@@ -177,3 +177,7 @@ pip install -e ".[dev]" && python -m pytest -q
 ```
 
 MIT licensed.
+
+---
+
+The story behind this project, with screenshots: [muyah.dev/work/muyah-code](https://muyah.dev/work/muyah-code).
