@@ -242,7 +242,7 @@ def test_requests_send_the_conversation_as_plain_json(project):
         app = make_app(srv, project)
         app.run_prompt("hi")
     first = srv.requests[0]
-    assert first["messages"][0]["role"] == "system" and first["messages"][-1]["content"].endswith("hi")
+    assert first["messages"][0]["role"] == "system" and first["messages"][-1]["content"].startswith("hi\n\n<now>")
     assert any(t["function"]["name"] == "Glob" for t in first["tools"])
     states = [e["state"] for e in app.events.history if e["type"] == "llm_status"]
     assert states[:2] == ["sent", "first_token"]          # the live view learns when it was really sent

@@ -54,9 +54,10 @@ class Session:
 
     def log_message(self, message: dict) -> None:
         if self.title is None and message.get("role") == "user":
+            from muyah_code.agent.prompts import typed_text
             from muyah_code.llm.content import text_of
 
-            content = text_of(message.get("content") or "")
+            content = typed_text(text_of(message.get("content") or ""))
             if not message.get("_images") and content and not content.startswith("<"):
                 self.title = " ".join(content.split())[:80]
                 self._append({"t": "title", "title": self.title})

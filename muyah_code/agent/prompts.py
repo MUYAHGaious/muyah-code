@@ -128,6 +128,30 @@ def reply_lines(max_output: int) -> int:
     return max(20, max_output // 40 // 10 * 10)
 
 
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December")       # written out here: strftime's names follow the machine's language
+
+
+def today_line(today: _dt.date) -> str:
+    """The date, and what to do with it. A model takes the year its training ended for the present: given a bare
+    "Date: 2026-12-01" it still searched the web for 2025. So the line names the year and says where it matters."""
+    return (f"- Today: {WEEKDAYS[today.weekday()]}, {today.day} {MONTHS[today.month - 1]} {today.year} "
+            f"({today.isoformat()}). The year is {today.year}, later than your training data: use {today.year} in web "
+            "searches and in anything you date, and expect newer versions than the ones you remember.")
+
+
+def now_line(now: _dt.datetime | None = None) -> str:
+    """The moment a message was sent, added to that message (see `turn_context_block`).
+
+    The system prompt is written once and must stay the same for caching, so its date goes stale in a session
+    that runs past midnight or is resumed days later. The newest message always carries the real time."""
+    now = now or _dt.datetime.now().astimezone()
+    offset = now.strftime("%z")                              # "+0100"; empty when the zone is unknown
+    zone = f" (UTC{offset[:3]}:{offset[3:5]})" if offset else ""
+    return f"<now>{WEEKDAYS[now.weekday()]} {now.day} {MONTHS[now.month - 1]} {now.year}, {now:%H:%M}{zone}</now>"
+
+
 def environment_block(inp: PromptInputs) -> str:
     os_name = f"{platform.system()} {platform.release()}"
     lines = [
@@ -135,7 +159,7 @@ def environment_block(inp: PromptInputs) -> str:
         f"- Working directory: {inp.cwd}",
         f"- Project root: {inp.project_root}",
         f"- Platform: {os_name}; Bash tool shell: {inp.shell_kind}",
-        f"- Date: {_dt.date.today().isoformat()}",
+        today_line(_dt.date.today()),
         f"- Model: {inp.model}",
         f"- Permission mode: {inp.permission_mode}",
     ]
@@ -201,9 +225,20 @@ PUSHBACK_NOTE = ("<note>The user is disagreeing with your previous answer. Re-ex
                  "it; if it does not, say so plainly and show why.</note>")
 
 
-def turn_context_block(lessons: str, pushback: bool = False, verify: str = "") -> str:
+TURN_MARKS = ("\n\n<now>", "\n\n<lessons>")       # where the additions start (the second: sessions saved before <now>)
+
+
+def typed_text(content: str) -> str:
+    """What the user typed: a saved message without the per-turn additions made for the model."""
+    cuts = [at for at in (content.find(mark) for mark in TURN_MARKS) if at >= 0]
+    return content[:min(cuts)] if cuts else content
+
+
+def turn_context_block(lessons: str, pushback: bool = False, verify: str = "", now: str = "") -> str:
     """Per-turn additions appended to the user message (keeps the system prompt cache-stable)."""
     parts = []
+    if now:
+        parts.append(now)
     if pushback:
         parts.append(PUSHBACK_NOTE)
     if verify:

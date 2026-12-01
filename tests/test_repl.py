@@ -236,7 +236,9 @@ def test_resize_redraws_everything_and_keeps_typed_text(project):
     assert state.get("redrawn") is True
     after_clear = screen.getvalue().split(CLEAR_SCREEN)[-1]
     assert "say hi" in after_clear and "hello" in after_clear  # the conversation was redrawn
-    assert any(m.get("content") == "half-typed" for m in app.agent.messages)  # typed text survived
+    from muyah_code.agent.prompts import typed_text
+
+    assert any(typed_text(str(m.get("content"))) == "half-typed" for m in app.agent.messages)  # typed text survived
 
 
 def test_resume_shows_the_earlier_conversation(project):

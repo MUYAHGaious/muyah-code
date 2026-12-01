@@ -270,6 +270,8 @@ These habits are written into the system prompt:
 - A skill's `allowed-tools` run without asking while you use it. A skill written or changed during the session does not get that until the next session, so the model cannot write itself a pass.
 - Claude Code `.claude/skills` also load.
 
+**It knows the date and the time.** The prompt names today's day and year and tells the model to use that year, since a model otherwise takes the year its training ended for the present. Each message you send carries the time it was sent, and a web search that names a recent past year is told today's date.
+
 **Sub-agents** (`explore`, `general`, `reviewer`, `editor`, or your own in `.muyah/agents/*.md`) work in a fresh context and hand back only a report. That keeps a small context window clean. `reviewer` is read-only: it looks at a finished change for real bugs and reports them with file, line and a way to trigger each.
 
 ## Watch it think

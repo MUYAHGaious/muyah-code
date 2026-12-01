@@ -279,7 +279,8 @@ def test_session_resume(project):
         app2 = App(app.cfg, RecUI(), cwd=project, mode="bypassPermissions", resume=sid, enable_mcp=False)
         app2.run_prompt("what number?")
         msgs = srv.requests[1]["messages"]
-    assert any(m.get("content") == "remember the number 42" for m in msgs)
+    # the earlier message comes back as it was sent, with the time it was sent
+    assert any(str(m.get("content")).startswith("remember the number 42\n\n<now>") for m in msgs)
 
 
 @pytest.mark.parametrize("fmt", ["json", "text"])

@@ -5,6 +5,10 @@ All notable changes to MUYAH-CODE. Versions follow [semantic versioning](https:/
 
 ## [Unreleased]
 
+- **It knows what day and time it is, and uses it.** A model takes the year its training ended for the present. In a real session in 2026 it searched the web for "most common scams 2025" three times: the prompt had the date, as a bare line that nothing told the model to use.
+  - The prompt now names the day and the year, and says to use that year in searches and in anything dated.
+  - Every message you send carries the time it was sent (`<now>Tuesday 1 December 2026, 14:32 (UTC+01:00)</now>`). A session that runs past midnight, or is resumed days later, still knows the present. The system prompt itself stays the same between turns.
+  - A web search that names a recent past year and not the present one gets today's date after its results. The query is never changed: an older year is history asked for on purpose.
 - **A cut-off `Write` keeps its content even when the file name never arrived.** llama.cpp with Qwen writes the arguments as content, then file name. Cut short, the call had all its content and no name, and it ended in "Nothing was saved" (three times in one real session, 15 minutes of generation).
   - The complete lines are now kept under a short name (`KEPT-1`). The model is asked only for the file name and gives `KEPT-1` as the content; the kept lines are written for it, and it continues from there.
   - The same happens when a cut-off call targets a file that already exists: the file is left alone and the content is kept.
@@ -40,11 +44,11 @@ All notable changes to MUYAH-CODE. Versions follow [semantic versioning](https:/
 - **`extra_body`: settings only your server understands,** sent with every request. Use it for the sampling a model's makers recommend (`top_k`, `min_p`, `presence_penalty`) or to switch thinking off on llama.cpp (`{"chat_template_kwargs": {"enable_thinking": false}}`). It is dropped when you switch provider.
 - **New `reviewer` sub-agent:** read-only, looks at a finished change for real bugs and reports each with file, line and a way to trigger it.
 - **New skills:** `delegation` (when to hand work to sub-agents and how to brief them) and `skill-writing` (MUYAH-CODE writes a new skill for you). A skill written during a session works right away, without a restart.
+  - Such a skill gives no permissions: its `allowed-tools` still ask until the next session. Otherwise the model could write a skill that allows `Bash`, load it, and run any command unasked.
 
 - **Fix: one reply cut off by the output limit made every later request fail** with `HTTP 500: Failed to parse tool call arguments as JSON` (llama.cpp), even after compaction.
   - The half-written tool call was kept in the conversation and sent back; llama.cpp refuses any request that holds a tool call whose arguments are not JSON.
   - Tool-call arguments are now always sent as valid JSON. A conversation saved with such a call can be resumed.
-  - Such a skill gives no permissions: its `allowed-tools` still ask until the next session. Otherwise the model could write a skill that allows `Bash`, load it, and run any command unasked.
 - **Files too long for one reply are written part after part.**
   - `Write` has `append: true`: it adds the content as new lines at the end of the file.
   - When the output limit cuts a `Write` off, the complete lines that arrived are saved (with the usual permission check) instead of being thrown away. The model is told where the file stops and appends the rest.

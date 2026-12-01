@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import re
 import warnings
 from urllib.parse import urlparse
@@ -24,6 +25,26 @@ def _ddgs():
         except ImportError as e:
             raise ToolError("Web search needs the 'ddgs' or 'duckduckgo_search' package: pip install ddgs") from e
     return DDGS
+
+
+def _today() -> _dt.date:
+    return _dt.date.today()
+
+
+# A year standing on its own: not part of a date (2025-06-01), an id (CVE-2025-1234) or a version (2025.1).
+_YEAR = re.compile(r"(?<![\d.-])(20\d\d)(?![\d-]|\.\d)")
+
+
+def stale_year_note(query: str, today: _dt.date) -> str:
+    """A model takes the year its training ended for the present, so it searches for last year's news.
+
+    When the newest year a query names is one of the last three and the present year is not in it, the result
+    says what year it is. The query is never changed: an older year is history asked for on purpose."""
+    years = {int(y) for y in _YEAR.findall(query)}
+    if not years or not today.year - 3 <= max(years) < today.year:
+        return ""
+    return (f"(Today is {today.isoformat()}. This query names {max(years)}: for the newest information search "
+            f"again with {today.year}, or without a year.)")
 
 
 def html_to_text(html: str) -> tuple[str, str]:
@@ -60,7 +81,8 @@ class WebSearchTool(Tool):
     kind = NETWORK
     description = (
         "Search the web (DuckDuckGo). Returns titles, URLs and snippets. Use for current docs, error "
-        "messages, library versions. Follow up with WebFetch on the most relevant URL."
+        "messages, library versions. Follow up with WebFetch on the most relevant URL. For what is current, use "
+        "the year given as Today in the environment, not an earlier one."
     )
     parameters = {
         "type": "object",
@@ -78,20 +100,22 @@ class WebSearchTool(Tool):
         query = args["query"].strip()
         n = min(max(int(args.get("max_results") or 6), 1), 15)
         DDGS = _ddgs()
+        note = stale_year_note(query, _today())
+        note = "\n\n" + note if note else ""       # on a failure too: the retry should not be the same stale query
         try:
             with warnings.catch_warnings():  # library deprecation notices must not print into the UI
                 warnings.simplefilter("ignore")
                 with DDGS() as d:
                     results = list(d.text(query, max_results=n))
         except Exception as e:
-            raise ToolError(f"Search failed: {e.__class__.__name__}: {e}") from e
+            raise ToolError(f"Search failed: {e.__class__.__name__}: {e}{note}") from e
         if not results:
-            return ToolResult(f"No results for '{query}'.", summary="0 results")
+            return ToolResult(f"No results for '{query}'.{note}", summary="0 results")
         lines = []
         for i, r in enumerate(results, 1):
             lines.append(f"{i}. {r.get('title', '').strip()}\n   {r.get('href') or r.get('url', '')}\n"
                          f"   {(r.get('body') or '').strip()[:300]}")
-        return ToolResult("\n".join(lines), summary=f"{len(results)} results")
+        return ToolResult("\n".join(lines) + note, summary=f"{len(results)} results")
 
 
 class WebFetchTool(Tool):

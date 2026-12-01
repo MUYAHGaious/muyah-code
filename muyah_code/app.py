@@ -12,7 +12,7 @@ from pathlib import Path
 from muyah_code import __version__
 from muyah_code.agent.context import ContextManager
 from muyah_code.agent.loop import Agent, TurnResult
-from muyah_code.agent.prompts import PromptInputs, build_system_prompt, git_snapshot, turn_context_block
+from muyah_code.agent.prompts import PromptInputs, build_system_prompt, git_snapshot, now_line, turn_context_block
 from muyah_code.config import Config, load_config
 from muyah_code.events import EventBus
 from muyah_code.hooks import HookRunner
@@ -569,15 +569,16 @@ class App:
         note, self.verify_note = self.verify_note, ""
         plan = self._plan_note(prompt)
         note = "\n".join(x for x in (plan, note) if x)
+        now = now_line()
         if not self.learning_enabled:
-            return turn_context_block("", pushback=pushback, verify=note)
+            return turn_context_block("", pushback=pushback, verify=note, now=now)
         k = int(self.cfg.get("learning.max_lessons_in_prompt", 5))
         found = self.lessons.search(prompt, k=k)
         self._current_lessons = found
         self.lessons.record_use(found)
         if found:
             self.events.emit("lessons", items=[x.render()[2:][:160] for x in found])
-        return turn_context_block("\n".join(x.render() for x in found), pushback=pushback, verify=note)
+        return turn_context_block("\n".join(x.render() for x in found), pushback=pushback, verify=note, now=now)
 
     def _make_agent(self, registry: ToolRegistry, ctx: ToolContext, ui: UI, session=None, extra: str = "",
                     subagent: bool = False, max_steps: int | None = None, llm=None, context=None) -> Agent:

@@ -314,13 +314,14 @@ class AcpSession:
 
     def replay_history(self) -> None:
         """session/load: the earlier conversation, sent back as it happened."""
+        from muyah_code.agent.prompts import typed_text
         from muyah_code.llm.content import text_of
 
         for m in self.app.agent.messages[1:]:
             role, text = m.get("role"), text_of(m.get("content") or "")
             if role == "user" and not m.get("_images") and text and not text.startswith("<tool_result"):
                 self.update({"sessionUpdate": "user_message_chunk",
-                             "content": {"type": "text", "text": text.split("\n\n<lessons>")[0]}})
+                             "content": {"type": "text", "text": typed_text(text)}})
             elif role == "assistant" and text.strip():
                 self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
 
