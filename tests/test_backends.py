@@ -77,3 +77,56 @@ def test_connect_saves_engine_profile(project, monkeypatch):
 def test_connect_fails_cleanly_when_unreachable(project, monkeypatch):
     monkeypatch.chdir(project)
     assert main(["connect", "http://127.0.0.1:9/v1", "--no-test"]) == 1
+
+
+# ------------------------------------------------------------------ the server launcher (backend/)
+
+def _launcher():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "backend" / "muyah_server.py"
+    spec = importlib.util.spec_from_file_location("muyah_server_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, path
+
+
+def test_the_server_notebook_carries_the_same_launcher_as_the_script():
+    import json
+
+    _, path = _launcher()
+    notebook = json.loads((path.parent / "muyah_server.ipynb").read_text(encoding="utf-8"))
+    cell = next("".join(c["source"]) for c in notebook["cells"] if "".join(c["source"]).startswith("%%writefile"))
+    assert cell.split("\n", 1)[1].strip() == path.read_text(encoding="utf-8").strip()
+    settings = "".join("".join(c["source"]) for c in notebook["cells"] if c["cell_type"] == "code")
+    assert "llamacpp" in settings
+
+
+def test_the_launcher_knows_llamacpp_and_names_the_model_plainly():
+    server, _ = _launcher()
+    assert set(server.ENGINES) == {"vllm", "colibri", "llamacpp"}
+    assert server.model_id_for("/workspace/models/x/Qwen3.6-27B-V2-abliterated-uncensored-Q4_K_M.gguf") == \
+        "qwen3.6-27b-v2-abliterated-uncensored-q4-k-m"
+    repo, name = server.split_gguf("lemuralabs/Some-GGUF:model-Q4_K_M.gguf")
+    assert (repo, name) == ("lemuralabs/Some-GGUF", "model-Q4_K_M.gguf")
+
+
+def test_the_launcher_finds_tunnel_addresses_and_prefers_them_in_the_order_given():
+    import re
+
+    server, _ = _launcher()
+    free = "http://abcde-203-0-113-7.a.free.pinggy.link\nhttps://abcde-203-0-113-7.a.free.pinggy.link\n"
+    assert re.findall(server.PINGGY_URL, free) == ["https://abcde-203-0-113-7.a.free.pinggy.link"]
+    assert re.findall(server.CLOUDFLARE_URL, "| https://some-words-here.trycloudflare.com |")
+    urls = {"pinggy": "https://p/v1", "cloudflare": "https://c/v1"}
+    assert server.best_tunnel(urls, "cloudflare,pinggy") == "https://c/v1"
+    assert server.best_tunnel(urls, "pinggy,cloudflare") == "https://p/v1"
+    assert server.best_tunnel({"pinggy": "https://p/v1"}, "cloudflare,pinggy") == "https://p/v1"
+
+
+def test_the_launcher_protects_a_public_address_with_a_key_unless_told_not_to():
+    server, _ = _launcher()
+    assert len(server.api_key_for("")) >= 20 and server.api_key_for("") != server.api_key_for("")
+    assert server.api_key_for("my-own-key") == "my-own-key"
+    assert server.api_key_for("off") == ""

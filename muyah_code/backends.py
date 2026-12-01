@@ -53,7 +53,8 @@ ENGINE_PRESETS: dict[str, EnginePreset] = {
         # No request timeout, no extra LLM calls for reflection, modest output budget.
         {"request_timeout": 0, "max_tokens": 4096, "learning": {"reflect": False}, "compact_threshold": 0.75},
         "One request at a time. Tool calling only on GLM/DeepSeek-V4/Kimi engines; others use the text protocol. "
-        "Through Cloudflare quick tunnels long prefills hit the ~100s limit (HTTP 524): prefer Pinggy."),
+        "Through a Cloudflare quick tunnel a request that stays silent ~100s is cut (HTTP 524); a free Pinggy "
+        "address has no such limit but stops after 60 minutes."),
     "soup": EnginePreset(
         "soup", 8000, "soup",
         'pip install "soup-cli[serve]"   (Python 3.10-3.12, in its own virtualenv)',
@@ -124,7 +125,8 @@ def tunnel_warning(url: str, engine: str | None) -> str | None:
     if "trycloudflare.com" in url and engine in ("colibri", None):
         return ("This is a Cloudflare quick tunnel: requests that stay silent for ~100s are cut (HTTP 524). "
                 "Big models with long prompts can exceed that before the first token. If you see 524 errors, "
-                "use the Pinggy URL from the server notebook instead.")
+                "use the Pinggy URL from the server notebook instead (a free Pinggy address has no such limit, "
+                "but it stops after 60 minutes).")
     return None
 
 
