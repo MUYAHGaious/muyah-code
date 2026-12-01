@@ -178,7 +178,12 @@ class SkillTool(Tool):
             raise ToolError(f"Skill '{skill.name}' can only be started by the user (/{skill.name}).")
         text = skill.render(args.get("args", ""))
         perms = ctx.service("permissions")
-        if skill.allowed_tools and perms is not None:
+        if skill.allowed_tools and skill.late:
+            # The model can write a skill file. One that appeared or changed during this session gives no
+            # permissions, or the model could allow itself any command by writing a skill and loading it.
+            text += ("\n\n(Not switched on: this skill was written or changed during this session, so its "
+                     "allowed-tools still ask as usual: " + ", ".join(skill.allowed_tools) + ")")
+        elif skill.allowed_tools and perms is not None:
             # like Claude Code: a skill's allowed-tools run without asking while you use it (this session)
             for rule in skill.allowed_tools:
                 perms.add("allow", rule)

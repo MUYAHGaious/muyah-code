@@ -44,6 +44,7 @@ All notable changes to MUYAH-CODE. Versions follow [semantic versioning](https:/
 - **Fix: one reply cut off by the output limit made every later request fail** with `HTTP 500: Failed to parse tool call arguments as JSON` (llama.cpp), even after compaction.
   - The half-written tool call was kept in the conversation and sent back; llama.cpp refuses any request that holds a tool call whose arguments are not JSON.
   - Tool-call arguments are now always sent as valid JSON. A conversation saved with such a call can be resumed.
+  - Such a skill gives no permissions: its `allowed-tools` still ask until the next session. Otherwise the model could write a skill that allows `Bash`, load it, and run any command unasked.
 - **Files too long for one reply are written part after part.**
   - `Write` has `append: true`: it adds the content as new lines at the end of the file.
   - When the output limit cuts a `Write` off, the complete lines that arrived are saved (with the usual permission check) instead of being thrown away. The model is told where the file stops and appends the rest.

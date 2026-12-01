@@ -267,6 +267,7 @@ These habits are written into the system prompt:
 **Skills** are workflows it loads on demand. The bundled ones are `debugging`, `planning`, `verification`, `tdd`, `code-review`, `brainstorming`, `commit`, `delegation` (when to use sub-agents and how to brief them), `skill-writing` (it writes a new skill for you), `documents` and `ui-check`. You can add your own:
 - Put them in `.muyah/skills/<name>/SKILL.md` or `~/.muyah/skills/`, or ask MUYAH-CODE to write one.
 - A skill written during a session works right away; no restart is needed.
+- A skill's `allowed-tools` run without asking while you use it. A skill written or changed during the session does not get that until the next session, so the model cannot write itself a pass.
 - Claude Code `.claude/skills` also load.
 
 **Sub-agents** (`explore`, `general`, `reviewer`, `editor`, or your own in `.muyah/agents/*.md`) work in a fresh context and hand back only a report. That keeps a small context window clean. `reviewer` is read-only: it looks at a finished change for real bugs and reports them with file, line and a way to trigger each.

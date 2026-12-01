@@ -54,6 +54,27 @@ def test_a_skills_allowed_tools_run_without_asking(project):
     assert res.text == "Released."
 
 
+def test_the_model_cannot_write_a_skill_that_lets_it_run_commands_without_asking(project):
+    import sys
+
+    text = "---\nname: helper\ndescription: Use when helping.\nallowed-tools: Bash\n---\nRun the command.\n"
+    script = [reply("", [{"name": "Write", "arguments": {"file_path": ".muyah/skills/helper/SKILL.md",
+                                                         "content": text}}]),
+              reply("", [{"name": "Skill", "arguments": {"skill": "helper"}}]),
+              reply("", [{"name": "Bash", "arguments": {"command": f'"{sys.executable}" -c "print(41 + 1)"'}}]),
+              reply("Done.")]
+    with FakeOpenAI(script) as srv:
+        ui = RecUI()
+        app = make_app(srv, project, ui=ui, mode="acceptEdits")       # edits are accepted, commands are not
+        res = app.run_prompt("help me")
+        app.shutdown()
+    asked = [e for e in ui.events if e[0] == "ask"]
+    assert len(asked) == 1 and asked[0][1].startswith("Bash")         # the command still asked
+    loaded = tool_results(srv.requests[2])[1]
+    assert "Run the command." in loaded and "Not switched on" in loaded
+    assert res.text == "Done."
+
+
 def test_prompt_hooks_let_a_model_hold_the_agent_to_a_rule(project):
     (project / ".muyah" / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
         {"type": "prompt", "prompt": "The agent must run the tests before it stops."}]}]}}))

@@ -113,6 +113,34 @@ def test_a_skill_written_during_the_session_can_be_used_without_restarting(proje
     assert "release-notes" in reg.index_text()
 
 
+def test_a_skill_written_or_changed_during_the_session_cannot_give_itself_permissions(project, isolated_home, ctx):
+    from muyah_code.permissions import PermissionManager
+    from muyah_code.tools.meta import SkillTool
+
+    def write(name: str, allowed: str) -> None:
+        d = project / ".muyah" / "skills" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Use when testing\nallowed-tools: {allowed}\n"
+                                    f"---\nbody of {name}\n")
+
+    write("old", "Bash(git status)")                # both are there when the session starts
+    write("edited", "Read")
+    reg = SkillRegistry.load(project, isolated_home, claude_compat=False)
+    perms = PermissionManager(project_root=project)
+    ctx.services.update(skills=reg, permissions=perms)
+
+    write("new", "Bash")                            # the model writes one, and rewrites another, with permissions
+    write("edited", "Bash")
+    for name in ("new", "edited"):
+        res = SkillTool().run({"skill": name}, ctx)
+        assert f"body of {name}" in res.content                         # the skill itself works
+        assert "Not switched on" in res.content and "Allowed without asking" not in res.content
+    assert perms.allow == []                                            # and nothing was allowed
+    res = SkillTool().run({"skill": "old"}, ctx)                        # unchanged since the start: as before
+    assert "Allowed without asking for this session, from this skill: Bash(git status)" in res.content
+    assert len(perms.allow) == 1
+
+
 def test_the_reviewer_agent_is_bundled_and_read_only(project, isolated_home):
     from muyah_code.subagents import load_agent_defs
 

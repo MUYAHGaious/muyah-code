@@ -16,6 +16,7 @@ Search order (later wins on name clash): bundled, ~/.claude/skills*, ~/.muyah/sk
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -68,6 +69,8 @@ class Skill:
     allowed_tools: list[str] = field(default_factory=list)
     disable_model_invocation: bool = False
     user_invocable: bool = True
+    digest: str = ""         # of the file's text, to tell a changed skill from the one the session started with
+    late: bool = False       # written or changed after the session started (see SkillTool: no permissions)
 
     def render(self, args: str = "") -> str:
         body = self.body.replace("$ARGUMENTS", args or "")
@@ -84,6 +87,7 @@ class SkillRegistry:
         self._skills: dict[str, Skill] = {}
         self.errors: list[str] = []
         self._dirs: list[tuple[Path, str]] = []      # where `load` looked, for `refresh`
+        self._at_start: dict[Path, str] = {}         # each skill file's digest when the session started
 
     @classmethod
     def load(cls, project_root: Path, home: Path, claude_compat: bool = True) -> SkillRegistry:
@@ -101,12 +105,15 @@ class SkillRegistry:
         return reg
 
     def refresh(self) -> None:
-        """Look in the same folders again: a skill written during the session is usable right away."""
+        """Look in the same folders again: a skill written during the session is usable right away.
+
+        Such a skill is marked `late`. The model can write a skill file itself, so a skill that appeared or
+        changed while the session ran must not be able to hand out permissions (`allowed-tools`)."""
         self.errors = []
         for d, source in self._dirs:
-            self.load_dir(d, source)
+            self.load_dir(d, source, started=True)
 
-    def load_dir(self, directory: Path, source: str) -> None:
+    def load_dir(self, directory: Path, source: str, started: bool = False) -> None:
         if not directory.is_dir():
             return
         for skill_md in sorted(directory.glob("*/SKILL.md")):
@@ -115,11 +122,16 @@ class SkillRegistry:
             except (OSError, ValueError, yaml.YAMLError) as e:
                 self.errors.append(f"{skill_md}: {e}")
                 continue
+            if started:
+                skill.late = self._at_start.get(skill_md) != skill.digest
+            else:
+                self._at_start[skill_md] = skill.digest
             self._skills[skill.name] = skill
 
     @staticmethod
     def _parse(path: Path, source: str) -> Skill:
-        meta, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        meta, body = parse_frontmatter(text)
         name = str(meta.get("name") or path.parent.name).strip()
         desc = str(meta.get("description") or "").strip()
         if not desc:
@@ -134,6 +146,7 @@ class SkillRegistry:
             allowed_tools=_as_list(meta.get("allowed-tools") or meta.get("allowed_tools")),
             disable_model_invocation=bool(meta.get("disable-model-invocation", False)),
             user_invocable=bool(meta.get("user-invocable", True)),
+            digest=hashlib.sha256(text.encode("utf-8")).hexdigest(),
         )
 
     def add(self, skill: Skill) -> None:
