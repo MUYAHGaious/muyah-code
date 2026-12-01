@@ -70,7 +70,13 @@ class Lesson:
         return f"{self.trigger} {self.lesson} {' '.join(self.tags)}"
 
     def render(self) -> str:
-        return f"- When {self.trigger.rstrip('.')}: {self.lesson}"
+        """One line for the prompt, "- When <trigger>: <lesson>", however the model worded the trigger: it
+        writes "When the reply is cut off" or "Reading a file again" as often as "fixing a failing test"."""
+        trigger = re.sub(r"^(?:(?:whenever|when)\b[:,]?\s*)+", "", self.trigger.strip().rstrip("."), flags=re.IGNORECASE)
+        first = trigger.split(" ", 1)[0]
+        if first.lower().endswith("ing") or first.lower() in ("a", "an", "the", "user", "users", "you", "it", "if"):
+            trigger = first.lower() + trigger[len(first):]         # a sentence start, not a name: no capital
+        return f"- When {trigger}: {self.lesson}"
 
 
 def _similarity(a: str, b: str) -> float:

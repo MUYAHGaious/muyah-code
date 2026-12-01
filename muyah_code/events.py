@@ -122,21 +122,30 @@ class TokenMeter:
         self.interval = interval
         self.text: list[str] = []
         self.thinking: list[str] = []
+        self.call_chars = 0         # characters of a tool call being written (counted, never shown as text)
         self.last = 0.0
 
     def feed(self, chunk: str, thinking: bool = False) -> None:
         (self.thinking if thinking else self.text).append(chunk)
+        self._tick()
+
+    def count(self, chars: int) -> None:
+        """A tool call grew by `chars`: the speed chart keeps moving while the model writes it."""
+        self.call_chars += chars
+        self._tick()
+
+    def _tick(self) -> None:
         now = time.monotonic()
         if now - self.last >= self.interval:
             self.flush()
             self.last = now
 
     def flush(self) -> None:
-        if self.text or self.thinking:
+        if self.text or self.thinking or self.call_chars:
             text, thinking = "".join(self.text), "".join(self.thinking)
-            self.bus.emit("llm_tokens", agent=self.agent, chars=len(text) + len(thinking), text=text,
-                          thinking=thinking)
-            self.text, self.thinking = [], []
+            self.bus.emit("llm_tokens", agent=self.agent, chars=len(text) + len(thinking) + self.call_chars,
+                          text=text, thinking=thinking)
+            self.text, self.thinking, self.call_chars = [], [], 0
 
 
 def load_events(path: Path) -> list[dict]:

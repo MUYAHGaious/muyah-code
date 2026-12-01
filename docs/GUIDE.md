@@ -34,12 +34,14 @@ Or, for your own GPU or a custom server, choose one of the following.
 
 **A. Your Colab GPU (or RunPod / any Linux GPU box).**
 1. Open `backend/muyah_server.ipynb` in Colab and pick a GPU runtime.
-2. Choose the engine and model in the settings cell, then run all cells.
+2. Choose the engine and model in the settings cell, then run all cells. The engines are `vllm` (HF models), `llamacpp` (GGUF models; set the model as `<hf repo>:<file.gguf>`) and `colibri` (huge MoE models).
 3. The notebook starts the server, opens a tunnel, runs a PONG test and prints a command like this, which you then run on your computer:
 
 ```bash
-muyah connect https://xyz.a.pinggy.link/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct-AWQ --engine vllm --context-window 32768
+muyah connect https://some-words.trycloudflare.com/v1 --model Qwen/Qwen2.5-Coder-32B-Instruct-AWQ --engine vllm --context-window 32768 --api-key <printed key>
 ```
+
+The address is public, so the server asks for a key: a random one each run unless you set your own. The context window is in the command because not every server reports it (colibri does not).
 
 **B. A server on your machine.**
 
@@ -99,7 +101,11 @@ Each engine gets a tuned preset. You select it with `--engine` or `muyah serve <
 | `ollama` | started with `OLLAMA_CONTEXT_LENGTH` | Ollama silently truncates at its small default context otherwise |
 | `llamacpp` | `--jinja` | native tool calling from the model's chat template |
 
-> **Tunnels:** Cloudflare quick tunnels drop requests that stay silent for about 100s (HTTP 524). A big model working through a long prompt can hit that before its first token. MUYAH-CODE detects a 524 and tells you to switch to the **Pinggy** URL, which has no such limit. The server notebook prints both.
+> **Tunnels:** the server notebook opens two and prints both addresses.
+> - **Cloudflare** stays up for the whole session, but drops a request that stays silent for about 100s (HTTP 524). A big model working through a long prompt can hit that before its first token.
+> - **Pinggy** never drops a slow request, but a free address stops after 60 minutes.
+>
+> Cloudflare is tried first. If you keep getting 524 errors, connect with the Pinggy address instead.
 
 ## Use it
 
@@ -141,7 +147,7 @@ muyah --resume                          # pick an earlier conversation from a li
 | `/provider` (or `/login`), `/logout <provider>` | pick a provider + paste an API key; remove a saved key |
 | `/model [id]`, `/models`, `/profile [name]`, `/connect <url>` | switch backends at runtime (the context window is re-detected) |
 | `/mode [manual\|edit\|ask\|plan\|auto]`, `/plan` | modes (also Shift+Tab) |
-| `/undo`, `/rewind` (Esc Esc) | go back to before the last turn, or any earlier one: code, conversation or both (commands' changes included) |
+| `/undo`, `/rewind` (Esc Esc) | go back to before the last turn, or any earlier one: code, conversation or both (commands' changes included). Snapshots of a project no session has used for 30 days are removed (`rewind.keep_days`); started in Desktop, Documents or Downloads themselves, only files edited with Write/Edit can be restored |
 | `/verify [quick\|full\|e2e]` | check the last changes only when you ask: lint + the changed files' tests, the whole suite, or run the app end to end |
 | `/mic` (F2, Ctrl+Space) | talk instead of typing (Windows voice typing, or Whisper elsewhere) |
 | `/btw <question>` | a side question, answered now and never added to the conversation (also while it works) |
@@ -258,11 +264,12 @@ These habits are written into the system prompt:
 - It plans anything with 3 or more steps in a **todo list**.
 - It **verifies with real commands** before claiming success, and it reports failures honestly.
 
-**Skills** are workflows it loads on demand. The bundled ones are `debugging`, `planning`, `verification`, `tdd`, `code-review`, `brainstorming` and `commit`. You can add your own:
-- Put them in `.muyah/skills/<name>/SKILL.md` or `~/.muyah/skills/`.
+**Skills** are workflows it loads on demand. The bundled ones are `debugging`, `planning`, `verification`, `tdd`, `code-review`, `brainstorming`, `commit`, `delegation` (when to use sub-agents and how to brief them), `skill-writing` (it writes a new skill for you), `documents` and `ui-check`. You can add your own:
+- Put them in `.muyah/skills/<name>/SKILL.md` or `~/.muyah/skills/`, or ask MUYAH-CODE to write one.
+- A skill written during a session works right away; no restart is needed.
 - Claude Code `.claude/skills` also load.
 
-**Sub-agents** (`explore`, `general`, or your own in `.muyah/agents/*.md`) work in a fresh context and hand back only a report. That keeps a small context window clean.
+**Sub-agents** (`explore`, `general`, `reviewer`, `editor`, or your own in `.muyah/agents/*.md`) work in a fresh context and hand back only a report. That keeps a small context window clean. `reviewer` is read-only: it looks at a finished change for real bugs and reports them with file, line and a way to trigger each.
 
 ## Watch it think
 
@@ -329,6 +336,7 @@ Your old colab-code config is imported automatically on first run.
   "context_window": 0,          // 0 = ask the server, then the model table, then 16384
   "max_tokens": 4096, "temperature": 0.2, "request_timeout": 300,   // 0 = never time out
   "tool_mode": "auto",          // auto | native | text
+  "extra_body": {},             // sent with every request: settings only your server understands (see below)
   "compact_threshold": 0.8, "max_steps": 60, "bash_timeout": 120, "shell": "auto",
   "theme": "teal",
   "learning": {"enabled": true, "reflect": true, "max_lessons_in_prompt": 5},
@@ -338,12 +346,24 @@ Your old colab-code config is imported automatically on first run.
 }
 ```
 
+**Settings only your server understands** go in `extra_body`, best inside the profile for that server:
+- Sampling the model's makers recommend: `muyah config set profiles.colab.extra_body '{"top_k": 20, "min_p": 0}'`
+- llama.cpp without thinking (faster, shorter replies): `{"chat_template_kwargs": {"enable_thinking": false}}`
+- It is dropped when you switch to another provider, so one server's settings never reach another.
+
 **Context handling for any model size:**
-- **Window size:** taken from your setting, else the server's `/v1/models`, else a table of known models.
+- **Window size:** taken from your setting, else the server's `/v1/models`, else a table of known models, else 16,384.
+  - When it falls back to 16,384, `muyah connect` and the first prompt of a session say so, with the command to set the real size. colibri does not report its `--ctx` value, so pass `--context-window` when you connect to it.
 - **Estimate calibration:** the token estimate is corrected using the real `prompt_tokens` the server reports.
 - **When to compact:** at 80% of the window. Old tool outputs are pruned first, then older turns are summarized.
+  - After a summary the conversation takes at most half of the room it has (the window minus the prompt and the tool list), so there is space to work before the next one.
 - **Overflow errors:** if the server still reports a context overflow, an emergency compaction runs and the request is retried.
 - **Scaled budgets:** output and tool-output limits scale with the window.
+- **Files longer than one reply:** a reply can hold at most `max_tokens` tokens (never more than a quarter of the window). When that limit cuts a `Write` off, the complete lines that arrived are saved, and the model appends the rest with `Write` and `append: true`, part after part. A cut-off call never replaces a file that already exists.
+  - Some servers send the content before the file name (llama.cpp with Qwen does). When such a call is cut off, the lines are kept as `KEPT-1`, and the model only has to give the file name with `KEPT-1` as the content.
+- **A reply that repeats itself is stopped** once the same block has streamed six times in a row (1,500 characters or more), instead of running to the output limit. For a `Write`, one copy of the repeated lines is kept. Switch it off with `"repeat_guard": false`.
+- **Long tool output is kept whole.** When a command's output is too long for the conversation, the model gets the start and the end, and the whole output is saved under `~/.muyah/outputs` (for 7 days) so it can read the rest instead of running the command again. `Read` gives a big file as whole lines that fit, with the line range.
+- **You see a tool call being written:** the status line names it and counts it (`Writing Write(src/app.py)… 3,240 chars`). Servers that send nothing until a call is complete (colibri) cannot show this.
 - **Prompt caching:** the system prompt stays byte-for-byte stable between turns, and per-turn material goes after it.
   - Local servers (vLLM, colibri, llama.cpp) reuse their prefix cache instead of re-reading everything.
   - On Anthropic the stable part is marked for caching. Cached input is billed at about a tenth of the normal price, so long sessions cost much less.

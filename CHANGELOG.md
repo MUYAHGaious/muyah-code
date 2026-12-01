@@ -5,6 +5,51 @@ All notable changes to MUYAH-CODE. Versions follow [semantic versioning](https:/
 
 ## [Unreleased]
 
+- **A cut-off `Write` keeps its content even when the file name never arrived.** llama.cpp with Qwen writes the arguments as content, then file name. Cut short, the call had all its content and no name, and it ended in "Nothing was saved" (three times in one real session, 15 minutes of generation).
+  - The complete lines are now kept under a short name (`KEPT-1`). The model is asked only for the file name and gives `KEPT-1` as the content; the kept lines are written for it, and it continues from there.
+  - The same happens when a cut-off call targets a file that already exists: the file is left alone and the content is kept.
+  - Kept content is written once, and never before the file name is known.
+- **You see a tool call being written.** While the model writes a long `Write` or `Bash` call nothing used to appear: minutes of "Thinking". The status line now names the call and counts it (`Writing Write(src/app.py)… 3,240 chars · 14 tok/s`), and the live view's speed chart keeps moving. Servers that send nothing until a call is complete (colibri) cannot show this.
+- **A reply that repeats itself is stopped.** When the same block of text streams six times in a row (1,500 characters or more), the request is closed instead of running to the output limit.
+  - For a `Write`, one copy of the repeated lines is kept and the model is told to go on from there.
+  - Works on text, thinking and tool calls. Switch it off with `"repeat_guard": false`.
+- **Fix: after Ctrl+C the server kept generating, and your next message waited behind it.** The abandoned request was only closed when text arrived, which never happens while a tool call is written (colibri sends only empty keep-alives). It is now closed at the next line of any kind.
+- **Long tool output is saved, not lost.** Output too long for the conversation used to have its middle cut out. The whole output now goes to a file under `~/.muyah/outputs` (kept 7 days), and the gap names it, so the model reads the rest instead of running the command again.
+  - `Read` gives a big file as the whole lines that fit, with the line range, so the next page is one `offset` away.
+- **Fixes from real session logs:**
+  - **Lean mode:** a hidden tool called by its name (`TodoWrite`, `WebFetch`, `Agent`) is switched on and run, instead of failing with "unknown tool".
+  - **Windows:** file tools understand Git Bash paths: `/tmp/x.js` is the temp folder and `/c/Users/...` is drive C. A file written by a command to `/tmp` used to be "not found".
+  - **Plan mode:** harmless commands are no longer refused as "not read-only": `2>&1`, `2>/dev/null`, `>/dev/null` and `$?` change nothing. Redirects into files are still refused.
+  - **A dead tunnel is explained.** A proxy's error page (HTTP 530, 502) was shown as raw HTML; it now says what happened and what to do.
+  - **Lessons read as sentences.** "When When the reply is cut off" and "When Reading a file" are gone.
+- **The rewind store no longer grows without end** (one had reached 1.5 GB):
+  - A whole-folder snapshot is not taken of Desktop, Documents, Downloads and similar folders; per-file undo still works there.
+  - Snapshot stores no session has used for 30 days are removed at start (`rewind.keep_days`, 0 = keep forever).
+  - Snapshots are packed when many have piled up; before, every version of every file stayed a separate file.
+- **Server launcher (`backend/muyah_server.py` and its notebook):**
+  - New `llamacpp` engine for GGUF models: builds llama.cpp when needed and downloads only the files it serves.
+  - A random API key guards the public address unless you set your own (`"off"` for none).
+  - Cloudflare is tried before Pinggy: a free Pinggy address stops after 60 minutes, which ends a long session. Both addresses are printed, with what each one's limit is.
+
+- **Less model time wasted on slow, self-hosted models.** Measured on real logs: about a third of 38 hours of model time went to replies and summaries that produced nothing.
+  - **A guessed context window is said out loud.** When the server does not report its size and the model is unknown, MUYAH-CODE assumes 16,384 tokens. `muyah connect` and the first prompt of a session now say so and give the command to set the real size. (575 calls had run on an assumed 16k against a server with 131k, which caused 100 needless summaries.)
+  - **Compaction leaves room to work.** Budgets are taken from the room the conversation really has (the window minus the prompt and the tool list). Before, a summary in a small window left the conversation 95% full, and it was summarised again a few steps later.
+  - **The model is told how long a reply can be** (in tokens and lines of code), and to write a longer file in parts. Some servers drop a tool call that hits the limit, so it has to know before it starts.
+  - **Failures that will repeat are retried once, not three times:** a tunnel timeout (524, 522, 504), a plain server error (500), and a request that waited out its whole timeout. A 524 used to cost about 9 minutes. Busy servers (429, 502, 503) are still retried three times.
+- **Fix: "context used" shows the number compaction acts on.** `/status` and the status line counted the full tool list even in lean mode, where only 6 tools are sent, and the live view left the tool list out. Both now count exactly what is sent.
+- **`extra_body`: settings only your server understands,** sent with every request. Use it for the sampling a model's makers recommend (`top_k`, `min_p`, `presence_penalty`) or to switch thinking off on llama.cpp (`{"chat_template_kwargs": {"enable_thinking": false}}`). It is dropped when you switch provider.
+- **New `reviewer` sub-agent:** read-only, looks at a finished change for real bugs and reports each with file, line and a way to trigger it.
+- **New skills:** `delegation` (when to hand work to sub-agents and how to brief them) and `skill-writing` (MUYAH-CODE writes a new skill for you). A skill written during a session works right away, without a restart.
+
+- **Fix: one reply cut off by the output limit made every later request fail** with `HTTP 500: Failed to parse tool call arguments as JSON` (llama.cpp), even after compaction.
+  - The half-written tool call was kept in the conversation and sent back; llama.cpp refuses any request that holds a tool call whose arguments are not JSON.
+  - Tool-call arguments are now always sent as valid JSON. A conversation saved with such a call can be resumed.
+- **Files too long for one reply are written part after part.**
+  - `Write` has `append: true`: it adds the content as new lines at the end of the file.
+  - When the output limit cuts a `Write` off, the complete lines that arrived are saved (with the usual permission check) instead of being thrown away. The model is told where the file stops and appends the rest.
+  - A cut-off call never replaces a file that already exists, and it says so when the saved text ends in the same lines repeated over and over (a model stuck in a loop).
+  - When a reply spends its whole limit and no tool call arrives, the model is told to split the work into parts. Before, it was told to "continue" and wrote the same oversized call again.
+
 - **Continue work you started in another AI tool** (`muyah import`, or `/import` in a session): it reads Claude Code, Codex CLI, OpenCode, Gemini CLI and Aider conversations for this folder, shows them with dates and sizes, and carries the chosen ones in.
   - Small conversations are copied as they are; big ones become a brief built locally (no model call): what you asked, files touched, commands run, and the last exchanges word for word.
   - Several tools at once: newest keeps its own words, older ones become briefs, each labelled with its tool and date, and files touched by more than one tool are listed as possible disagreements.

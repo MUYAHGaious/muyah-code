@@ -167,3 +167,69 @@ def test_big_files_are_left_out_of_snapshots(project):
         app.rewind.wait_ready()
         assert "data.bin" in app.rewind.shadow.skipped
         app.shutdown()
+
+
+# ------------------------------------------------------------------ the store does not grow without end
+
+def test_a_whole_user_folder_is_not_snapshotted(tmp_path, monkeypatch):
+    """Started in Desktop, the shadow repository copied everything on it: 1.4 GB for one session."""
+    from pathlib import Path
+
+    from muyah_code.rewind import ShadowRepo
+
+    user = tmp_path / "user"
+    for folder in ("Desktop/project", "Documents", "Downloads", "OneDrive/Desktop", "code/app"):
+        (user / folder).mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user))
+    home = user / ".muyah"
+    for broad in ("Desktop", "Documents", "Downloads", "OneDrive", "OneDrive/Desktop"):
+        assert not ShadowRepo.usable(user / broad, home), broad
+        assert "too much" in ShadowRepo.unusable_reason(user / broad, home)
+    assert ShadowRepo.usable(user / "Desktop" / "project", home)       # a project inside it is fine
+    assert ShadowRepo.usable(user / "code" / "app", home)
+    assert not ShadowRepo.usable(user, home)
+
+
+def test_stores_nobody_used_for_a_month_are_removed(tmp_path):
+    import os
+    import time
+
+    from muyah_code.rewind import tidy_stores
+
+    home = tmp_path / "home"
+    old, fresh, hooks = home / "rewind" / "aaaa", home / "rewind" / "bbbb", home / "rewind" / "_no_hooks"
+    for store in (old, fresh, hooks):
+        (store / "objects" / "ab").mkdir(parents=True)
+        (store / "objects" / "ab" / "cdef").write_bytes(b"x" * 2048)
+        (store / "HEAD").write_text("ref: refs/heads/main\n")
+    long_ago = time.time() - 40 * 86400
+    for root, dirs, files in os.walk(old):
+        for name in dirs + files:
+            os.utime(os.path.join(root, name), (long_ago, long_ago))
+    os.utime(old, (long_ago, long_ago))
+    for root, dirs, files in os.walk(hooks):
+        for name in dirs + files:
+            os.utime(os.path.join(root, name), (long_ago, long_ago))
+    os.utime(hooks, (long_ago, long_ago))
+    removed, freed = tidy_stores(home, keep_days=30)
+    assert removed == 1 and freed >= 2048
+    assert not old.exists() and fresh.exists() and hooks.exists()
+    assert tidy_stores(home, keep_days=30) == (0, 0)                    # nothing left to do
+    assert tidy_stores(tmp_path / "no-such-home", keep_days=30) == (0, 0)
+
+
+def test_piled_up_snapshots_are_packed_and_still_restore(project, isolated_home):
+    from muyah_code.rewind import ShadowRepo
+
+    repo = ShadowRepo(isolated_home, project, "s1")
+    shas = []
+    for i in range(6):
+        (project / f"f{i}.txt").write_text(f"content {i}\n" * 50)
+        shas.append(repo.snapshot(f"turn {i}"))
+    assert repo.loose_objects() >= 12
+    assert repo.pack(min_loose=10, wait=True)
+    assert list((repo.git_dir / "objects" / "pack").glob("*.pack")) and repo.loose_objects() < 12
+    (project / "f5.txt").unlink()
+    repo.restore(repo.snapshot("now"), shas[-1])                          # every snapshot is still there
+    assert (project / "f5.txt").read_text() == "content 5\n" * 50
+    assert not repo.pack(min_loose=10, wait=True)                         # nothing piled up: nothing to do

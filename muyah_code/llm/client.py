@@ -87,6 +87,10 @@ def error_kind(e: BaseException) -> str:
     return "other"
 
 
+class RequestStopped(Exception):
+    """The caller gave the request up (Ctrl+C) while its reply was streaming; the connection is closed."""
+
+
 class ToolsUnsupportedError(LLMError):
     """The server rejected the `tools` parameter (e.g. vLLM without --enable-auto-tool-choice)."""
 
@@ -119,6 +123,8 @@ class AssistantMessage:
     usage: dict = field(default_factory=dict)
     # provider-private data to replay with this message (keys start with "_"; stripped for other providers)
     raw: dict = field(default_factory=dict)
+    # the reply was stopped while it streamed because it kept repeating itself (finish_reason is then "length")
+    repeated: bool = False
 
     def to_message(self) -> dict:
         msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
@@ -130,7 +136,7 @@ class AssistantMessage:
                     "type": "function",
                     "function": {
                         "name": tc.name,
-                        "arguments": tc.raw_arguments or json.dumps(tc.arguments or {}),
+                        "arguments": replay_arguments(tc.raw_arguments, None if tc.parse_error else tc.arguments),
                     },
                     **tc.extra,
                 }
@@ -169,6 +175,144 @@ def parse_arguments(raw: str) -> tuple[dict | None, str | None]:
     if not isinstance(val, dict):
         return None, f"arguments must be a JSON object, got {type(val).__name__}"
     return val, None
+
+
+def salvage_arguments(raw: str) -> tuple[dict, str | None]:
+    """What is left of tool-call arguments that stop mid-way (the model hit its output limit while writing
+    them): every complete field, plus the text of the string that was being written when the output stopped.
+    Returns (fields, name of that unfinished field or None); ({}, None) when nothing is usable."""
+    text = (raw or "").lstrip()
+    fields: dict = {}
+    if not text.startswith("{"):
+        return fields, None
+    decoder = json.JSONDecoder(strict=False)
+    pos, end = 1, len(text)
+
+    def skip(chars: str) -> None:
+        nonlocal pos
+        while pos < end and text[pos] in chars:
+            pos += 1
+
+    while True:
+        skip(" \t\r\n,")
+        if pos >= end or text[pos] != '"':
+            return fields, None
+        try:
+            key, pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            return fields, None                      # stopped inside a field's name
+        skip(" \t\r\n")
+        if pos >= end or text[pos] != ":":
+            return fields, None
+        pos += 1
+        skip(" \t\r\n")
+        if pos >= end:
+            return fields, None
+        try:
+            value, after = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            if text[pos] != '"':
+                return fields, None
+            fields[key] = _unfinished_string(text[pos + 1:])
+            return fields, key
+        if after >= end and isinstance(value, (int, float)) and not isinstance(value, bool):
+            return fields, None                      # a number at the very end may itself be cut short
+        fields[key] = value
+        pos = after
+
+
+def _unfinished_string(body: str) -> str:
+    """The text of a JSON string that has no closing quote, without an escape the cut left half-written."""
+    for drop in range(12):                           # at most "\ud83d\ude0": half of a two-part character
+        try:
+            text = json.loads('"' + body[:len(body) - drop] + '"', strict=False)
+        except json.JSONDecodeError:
+            continue
+        return text[:-1] if text and "\ud800" <= text[-1] <= "\udbff" else text
+    return ""
+
+
+def replay_arguments(raw, parsed: dict | None = None) -> str:
+    """A tool call's arguments as they can be sent back to a server: always one JSON object.
+
+    Servers parse the arguments of every call in the conversation (llama.cpp answers HTTP 500 "Failed to parse
+    tool call arguments as JSON" otherwise), so a call the output limit cut off mid-string would fail that
+    request and every one after it. Such a call is replaced by its short complete fields and a note; the text
+    it was writing is left out (it is incomplete, and it would only fill the context)."""
+    if not isinstance(raw, str):
+        return json.dumps(raw if isinstance(raw, dict) else parsed or {})
+    try:
+        if isinstance(json.loads(raw), dict):
+            return raw
+    except json.JSONDecodeError:
+        pass
+    if isinstance(parsed, dict):
+        return json.dumps(parsed)
+    fields, unfinished = salvage_arguments(raw)
+    kept, left_out = {}, []
+    for key, value in fields.items():
+        if isinstance(value, str) and (key == unfinished or len(value) > 200):
+            left_out.append(f"{key} ({len(value):,} characters)")
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            kept[key] = value
+        else:
+            left_out.append(key)
+    if raw.strip():
+        kept["_note"] = ("these arguments were not valid JSON (cut off by the output limit?), so the call did not "
+                         "run as written" + (f"; left out here: {', '.join(left_out)}" if left_out else ""))
+    return json.dumps(kept)
+
+
+def repeated_block(text: str) -> int:
+    """Length of the block `text` ends with over and over, 0 when it does not: at least six copies in a row
+    that together span 1,500 characters or more.
+
+    That is what a model stuck in a loop streams (the same lines, the same list items, blank lines) until
+    its output limit: minutes of generation for nothing. A few copies, similar-but-different lines and short
+    runs like a row of dashes are normal text and are left alone."""
+    tail = text[-8000:]
+    n = len(tail)
+    if n < 1500:
+        return 0
+    probe, end = tail[-48:], n - 1
+    for _ in range(40):
+        # Every earlier place the last 48 characters appear is a candidate for the length of the loop. The
+        # nearest one is often not it: in a list wrapped over several lines the same items come back inside
+        # a line too (the reply this was written for repeated every 77 characters there, and every 401 as a whole).
+        at = tail.rfind(probe, 0, end)
+        if at < 0:
+            return 0
+        unit = n - 48 - at
+        span = unit * -(-250 // unit)            # short units (one line, one item): compare longer stretches
+        if span * 6 > n:
+            return 0                             # anything farther back leaves no room for six copies
+        block = tail[n - span:]
+        if all(tail[n - span * k: n - span * (k - 1)] == block for k in range(2, 7)):
+            return unit
+        end = at + 47
+    return 0
+
+
+class _RepeatWatch:
+    """Watches each stream of one reply (text, reasoning, every tool call) for a loop."""
+
+    STEP = 400                                   # look again after this many new characters
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.tails: dict = {}
+        self.unseen: dict = {}
+
+    def feed(self, key, piece: str) -> bool:
+        """True when the stream `key` now ends in a loop."""
+        if not self.enabled or not piece:
+            return False
+        self.tails[key] = (self.tails.get(key, "") + piece)[-8000:]
+        self.unseen[key] = self.unseen.get(key, 0) + len(piece)
+        if self.unseen[key] < self.STEP:
+            return False
+        self.unseen[key] = 0
+        return repeated_block(self.tails[key]) > 0
 
 
 def split_think(text: str) -> tuple[str, str]:
@@ -239,6 +383,16 @@ def _retryable(e: BaseException) -> bool:
                                              (e.status_code == 429 or e.status_code >= 500))
 
 
+def _retry_limit(e: BaseException, configured: int) -> int:
+    """How many more times to try. A request that waited out its whole timeout, a tunnel that gave up after
+    100 silent seconds (524, 522, 504) and a plain server error (500) mostly fail the same way again, and
+    every attempt can cost minutes (a 524 retried three times took 9 minutes each in real logs): once more
+    only. A refused connection, 429, 502 and 503 fail fast and often pass on a later try: the full count."""
+    slow_or_repeatable = (getattr(e, "status_code", None) in (500, 504, 522, 524)
+                          or isinstance(e, httpx.ReadTimeout))
+    return min(1, configured) if slow_or_repeatable else configured
+
+
 def make_client(cfg):
     """The right client for the configured API: native Claude, or any OpenAI-compatible server."""
     if (cfg.get("api") or "openai") == "anthropic":
@@ -263,9 +417,16 @@ class LLMClient:
         extra_headers: dict | None = None,
         max_retries: int = 3,
         min_request_interval: float = 0.0,
+        extra_body: dict | None = None,
+        repeat_guard: bool = True,
     ):
         self.base_url = base_url
         self.model = model
+        # stop a streamed reply that repeats itself instead of letting it run to the output limit
+        self.repeat_guard = repeat_guard
+        # settings only this server understands, sent with every request: sampling (top_k, min_p,
+        # presence_penalty...), llama.cpp's {"chat_template_kwargs": {"enable_thinking": false}}, colibri's cache_slot
+        self.extra_body = dict(extra_body or {})
         # services that allow one request every N seconds (the free trial): wait out the gap instead of failing
         self.min_request_interval = float(min_request_interval or 0)
         self._last_request_at = 0.0
@@ -302,6 +463,8 @@ class LLMClient:
             stream=bool(cfg.get("stream", True)),
             extra_headers=cfg.get("extra_headers") or {},
             min_request_interval=float(cfg.get("min_request_interval", 0) or 0),
+            extra_body=cfg.get("extra_body") or {},
+            repeat_guard=bool(cfg.get("repeat_guard", True)),
         )
 
     def _pace(self) -> None:
@@ -353,11 +516,17 @@ class LLMClient:
         temperature: float | None = None,
         purpose: str = "main",
         tool_choice: str | None = None,
+        on_tool_call: Callable[[str, str, int], None] | None = None,
+        stopped: Callable[[], bool] | None = None,
     ) -> AssistantMessage:
-        """purpose says what the call is for (main, subagent:<type>, compact, reflect...) in the usage log."""
+        """purpose says what the call is for (main, subagent:<type>, compact, reflect...) in the usage log.
+        on_tool_call(name, arguments so far, characters just added): a tool call as it is being written.
+        stopped(): True once the caller has given the request up; the stream is then closed at its next line
+        (raises RequestStopped), which also stops the server generating a reply nobody will read."""
         started = time.monotonic()
         messages = [self._outgoing(m) for m in messages]
         kwargs: dict[str, Any] = {
+            **getattr(self, "extra_body", {}),       # first: it can add settings, never replace the request itself
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature if temperature is None else temperature,
@@ -374,7 +543,7 @@ class LLMClient:
             try:
                 self._pace()
                 if self.stream:
-                    result = self._chat_stream(kwargs, on_text, on_reasoning)
+                    result = self._chat_stream(kwargs, on_text, on_reasoning, on_tool_call, stopped)
                 else:
                     result = self._chat_once(kwargs, on_text, on_reasoning)
                 self.total_usage["requests"] += 1
@@ -406,7 +575,7 @@ class LLMClient:
                 if status == 402 or is_billing_error(str(e)):   # e.g. OpenAI 429 insufficient_quota
                     raise LLMError(self._billing_message(e)) from e
                 if _retryable(e):
-                    if attempt > self.max_retries:
+                    if attempt > _retry_limit(e, self.max_retries):
                         raise LLMError(self._describe(e), kind=error_kind(e)) from e
                     time.sleep(max(min(2 ** attempt, 20), self.min_request_interval))
                     continue
@@ -425,7 +594,7 @@ class LLMClient:
             raise HTTPStatusFailure(500, data, resp.headers)
         return data if isinstance(data, dict) else {}
 
-    def _events(self, body: dict):
+    def _events(self, body: dict, stopped: Callable[[], bool] | None = None):
         """A streaming chat completion: yields each server-sent event's JSON."""
         if self.on_status:
             self.on_status("sent")
@@ -435,6 +604,11 @@ class LLMClient:
                 resp.read()
                 raise HTTPStatusFailure(resp.status_code, _json_or_text(resp), resp.headers)
             for line in resp.iter_lines():
+                # Checked on every line, empty keep-alives included: colibri sends nothing else while it
+                # writes a tool call, and a request given up there used to stay open until the server was
+                # done, so the engine went on generating and the user's next prompt waited behind it.
+                if stopped is not None and stopped():
+                    raise RequestStopped()
                 if not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
@@ -485,15 +659,15 @@ class LLMClient:
         return self._tag(AssistantMessage(visible, reasoning, calls, choice.get("finish_reason"),
                                           resp.get("usage") or {}))
 
-    def _chat_stream(self, kwargs, on_text, on_reasoning) -> AssistantMessage:
+    def _chat_stream(self, kwargs, on_text, on_reasoning, on_tool_call=None, stopped=None) -> AssistantMessage:
         kwargs = {**kwargs, "stream": True, "stream_options": {"include_usage": True}}
-        stream = self._events(kwargs)
+        stream = self._events(kwargs, stopped)
         try:
             first_event = next(stream, None)
         except HTTPStatusFailure as e:
             if e.status_code == 400 and "stream_options" in str(e):   # an older server without usage in streams
                 kwargs.pop("stream_options")
-                stream = self._events(kwargs)
+                stream = self._events(kwargs, stopped)
                 first_event = next(stream, None)
             else:
                 raise
@@ -514,6 +688,8 @@ class LLMClient:
                 on_text(t)
 
         filt = _ThinkFilter(rec_text, rec_reasoning)
+        watch = _RepeatWatch(getattr(self, "repeat_guard", True))
+        looping = False
 
         def chunks():
             if first_event is not None:
@@ -540,8 +716,10 @@ class LLMClient:
                 r = delta.get("reasoning_content") or delta.get("reasoning")
                 if r:
                     rec_reasoning(r)
+                    looping = watch.feed("reasoning", r) or looping
                 if delta.get("content"):
                     filt.feed(delta["content"])
+                    looping = watch.feed("text", delta["content"]) or looping
                 for tcd in delta.get("tool_calls") or []:
                     idx = tcd.get("index") if tcd.get("index") is not None else len(pending)
                     slot = pending.setdefault(idx, {"id": None, "name": "", "args": "", "extra": {}})
@@ -552,7 +730,16 @@ class LLMClient:
                     if fn.get("name"):
                         slot["name"] += fn["name"]
                     if fn.get("arguments"):
-                        slot["args"] += fn["arguments"] if isinstance(fn["arguments"], str) else json.dumps(fn["arguments"])
+                        piece = fn["arguments"] if isinstance(fn["arguments"], str) else json.dumps(fn["arguments"])
+                        slot["args"] += piece
+                        if on_tool_call is not None:
+                            on_tool_call(slot["name"], slot["args"], len(piece))
+                        looping = watch.feed(idx, piece) or looping
+                if looping:
+                    # Closing the stream stops the server too. What arrived is handled like a reply cut off
+                    # by the output limit: the complete lines of a Write are kept, the model is told why.
+                    finish = "length"
+                    break
         finally:
             filt.flush()
             stream.close()
@@ -569,7 +756,7 @@ class LLMClient:
                 tc.id = slot["id"]
             calls.append(tc)
         return self._tag(AssistantMessage("".join(text_parts).strip(), "".join(reasoning_parts), calls, finish,
-                                          usage))
+                                          usage, repeated=looping))
 
     # ------------------------------------------------------------------ helpers
 
@@ -586,6 +773,8 @@ class LLMClient:
         if out.get("tool_calls") and message.get(ENDPOINT_KEY) != self.base_url:
             out["tool_calls"] = [{k: v for k, v in tc.items() if k in ("id", "type", "function")}
                                  for tc in out["tool_calls"]]
+        if out.get("tool_calls"):       # a conversation saved before cut-off calls were stored as valid JSON
+            out["tool_calls"] = [_sendable(tc) for tc in out["tool_calls"]]
         return printable(out)
 
     def _describe(self, e: Exception) -> str:
@@ -594,10 +783,19 @@ class LLMClient:
         prefix = f"HTTP {status}: " if status else ""
         if status in (524, 522, 504):
             return (f"HTTP {status}: the tunnel/proxy gave up waiting for the model. Cloudflare quick tunnels "
-                    "drop requests that stay silent for ~100s (long prefill on big models). Use a tunnel without "
-                    "that limit (the Pinggy URL printed by the MUYAH server notebook) or a smaller prompt/model.")
+                    "drop requests that stay silent for ~100s (long prefill on big models). If it keeps happening, "
+                    "use the Pinggy address the server notebook prints (no such limit, but a free one stops "
+                    "after 60 minutes), or a smaller prompt or model.")
         if isinstance(e, httpx.HTTPError):
             return f"Cannot reach {self.base_url} ({e.__class__.__name__}). Is the server/tunnel up? Try /model or /config."
+        if detail.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+            # a proxy's or tunnel's error page, not an API reply: say what it means instead of printing HTML
+            if status == 530:
+                return ("HTTP 530: the tunnel address no longer leads anywhere (the tunnel was closed or the "
+                        "machine behind it stopped). Start the tunnel again, then run muyah connect with its new "
+                        "address.")
+            return (f"HTTP {status}: the tunnel or proxy answered, but the model server behind it did not. "
+                    "Is the server still running? Check its log, then try again.")
         return prefix + detail[:800]
 
     def _billing_message(self, e: Exception) -> str:
@@ -621,6 +819,15 @@ class LLMClient:
         if not ids:
             return ""
         return f"\nModel '{self.model}' not found. Available: {', '.join(ids[:10])}. Switch with /model <name>."
+
+
+def _sendable(tool_call: dict) -> dict:
+    """The stored tool call, with arguments a server can parse (see `replay_arguments`)."""
+    fn = tool_call.get("function")
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return tool_call
+    arguments = replay_arguments(fn["arguments"])
+    return tool_call if arguments is fn["arguments"] else {**tool_call, "function": {**fn, "arguments": arguments}}
 
 
 def _json_or_text(resp: httpx.Response):

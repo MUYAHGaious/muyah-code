@@ -33,6 +33,7 @@ class UI:
     def reasoning(self, chunk: str) -> None: ...
     def assistant_end(self) -> None: ...
     def model_status(self, state: str) -> None: ...   # "sent" (waiting for the provider) / "first_token"
+    def tool_progress(self, title: str, chars: int) -> None: ...   # a tool call being written: Write(a.py), so far
     def busy(self, label: str) -> None: ...           # work with no output of its own (keep the spinner going)
     def handoff(self, command: str, targets: list[str]) -> None: ...  # a delete the user should run themselves
     def compact_started(self, messages: int, yours: int, tokens: int) -> None: ...   # compaction begins

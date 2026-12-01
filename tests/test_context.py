@@ -132,6 +132,27 @@ def test_compaction_never_grows_the_context_when_the_current_turn_is_the_big_par
     assert [m["role"] for m in new if m["role"] == "tool"]              # every tool result still answered
 
 
+class GreedySummarizer:
+    """Writes a summary as long as it is allowed to, like a model that fills whatever room it gets."""
+
+    def chat(self, messages, max_tokens=0, **kw):
+        return AssistantMessage(content="fact " * int(max_tokens * 0.7))     # about max_tokens tokens
+
+
+def test_after_a_summary_there_is_room_to_work_before_the_next_one():
+    """A 16k window where the system prompt and the tool list take 3.6k. After a summary the conversation still
+    filled 92% of what it may use, so a few steps later it was summarised again: 100 times in real logs."""
+    cm = ContextManager(16384, 4096, threshold=0.75)
+    tools = [{"type": "function", "function": {"name": "T", "description": "d" * 7000, "parameters": {}}}]
+    msgs = [{"role": "system", "content": "s" * 5600}] + convo(14, 3000)[1:]
+    fixed = cm.count(msgs[:1], tools)                       # sent with every request, compaction cannot shrink it
+    room = cm.usable * cm.threshold - fixed                 # what the conversation may fill before compaction starts
+    assert cm.needs_compaction(msgs, tools)
+    new, desc = cm.compact(msgs, GreedySummarizer(), tools=tools)
+    assert "LLM summary" in desc
+    assert cm.count(new, tools) - fixed <= room * 0.6, f"{cm.count(new, tools) - fixed} of {room:.0f}"
+
+
 def test_the_compaction_report_is_one_clear_line():
     from muyah_code.agent.loop import compact_summary
 

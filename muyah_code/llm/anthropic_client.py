@@ -217,7 +217,9 @@ class AnthropicClient:
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
              on_text: Callable[[str], None] | None = None, on_reasoning: Callable[[str], None] | None = None,
              max_tokens: int | None = None, temperature: float | None = None,
-             purpose: str = "main", tool_choice: str | None = None) -> AssistantMessage:
+             purpose: str = "main", tool_choice: str | None = None,
+             on_tool_call=None, stopped=None) -> AssistantMessage:
+        # on_tool_call / stopped: accepted so every client is called the same way (see LLMClient.chat)
         started = time.monotonic()
         a = self._anthropic
         params = self._params(messages, tools, max_tokens)

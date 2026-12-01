@@ -45,7 +45,8 @@ LEAN_DESCRIPTIONS = {
             "PDF (pages=\"1-5\"), Word, Excel, PowerPoint and other documents as text.",
     "Edit": "Replace old_string with new_string in a file. old_string must match the file exactly and be unique "
             "(or set replace_all). Read the file first.",
-    "Write": "Create or overwrite a file with content. Read an existing file first.",
+    "Write": "Create or overwrite a file with content. Read an existing file first. A file too long for one reply: "
+             "write the first part, then each next part with append=true (adds it at the end).",
     "Bash": "Run a shell command in the project folder and get its output and exit code.",
     "Grep": "Search file contents with a regex. output_mode: files_with_matches (default) or content.",
     "Glob": "Find files by name pattern, e.g. **/*.py.",
@@ -154,6 +155,12 @@ def lean_registry(full: ToolRegistry) -> ToolRegistry:
     reg = ToolRegistry(core)
     if hidden:
         reg.register(FindToolsTool(reg, hidden))
+
+        def switch_on(name: str) -> Tool | None:
+            """A tool that exists but is hidden, asked for by name (or by a name models commonly use for it)."""
+            tool = full.get(name)
+            return tool if tool is not None and tool.name not in CORE else None
+        reg.on_missing = switch_on
     return reg
 
 

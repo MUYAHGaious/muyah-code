@@ -56,6 +56,41 @@ def test_write_detects_external_modification(ctx, project):
         WriteTool().run({"file_path": "d.py", "content": "agent"}, ctx)
 
 
+def test_write_append_adds_new_lines_at_the_end(ctx, project):
+    WriteTool().run({"file_path": "big.py", "content": "a = 1\nb = 2"}, ctx)          # no newline at its end
+    res = WriteTool().run({"file_path": "big.py", "content": "c = 3\n", "append": True}, ctx)
+    assert (project / "big.py").read_text() == "a = 1\nb = 2\nc = 3\n"
+    assert "Appended 1 line to big.py" in res.content and "now 3 lines" in res.content
+
+
+def test_write_append_creates_the_file_when_it_is_missing(ctx, project):
+    res = WriteTool().run({"file_path": "new.txt", "content": "x\n", "append": True}, ctx)
+    assert (project / "new.txt").read_text() == "x\n" and "Created" in res.content
+
+
+def test_write_append_keeps_crlf_and_can_be_undone(ctx, project):
+    f = project / "w.txt"
+    f.write_bytes(b"one\r\ntwo\r\n")
+    ReadTool().run({"file_path": "w.txt"}, ctx)
+    WriteTool().run({"file_path": "w.txt", "content": "three\nfour\n", "append": True}, ctx)
+    assert f.read_bytes() == b"one\r\ntwo\r\nthree\r\nfour\r\n"
+    ctx.service("checkpoints").undo()
+    assert f.read_bytes() == b"one\r\ntwo\r\n"
+
+
+def test_write_append_to_a_file_it_has_not_read_is_refused(ctx, project):
+    (project / "u.txt").write_text("user text\n")
+    with pytest.raises(ToolError, match="must Read"):
+        WriteTool().run({"file_path": "u.txt", "content": "x\n", "append": True}, ctx)
+    assert (project / "u.txt").read_text() == "user text\n"
+
+
+def test_write_append_preview_shows_only_what_is_added(ctx, project):
+    WriteTool().run({"file_path": "p.py", "content": "a = 1\n"}, ctx)
+    diff = WriteTool().preview({"file_path": "p.py", "content": "b = 2\n", "append": True}, ctx)
+    assert "+b = 2" in diff and "-a = 1" not in diff
+
+
 def test_edit_exact_unique(ctx, project):
     (project / "e.py").write_text("def a():\n    return 1\n\ndef b():\n    return 1\n")
     ReadTool().run({"file_path": "e.py"}, ctx)

@@ -23,6 +23,20 @@ def test_add_dedupe_persist(tmp_path):
     assert {x.scope for x in reloaded.lessons} == {"project", "global"}
 
 
+def test_a_lesson_reads_as_one_sentence_however_its_trigger_was_written():
+    """Models write the trigger as "When the reply is cut off" or "Reading a file again": the prompt then said
+    "When When the reply..." and "When Reading a file...", every turn."""
+    assert Lesson("When the reply is cut off mid-task", "Run the next step.").render() == \
+        "- When the reply is cut off mid-task: Run the next step."
+    assert Lesson("Reading a file that was read before.", "Use Grep.").render() == \
+        "- When reading a file that was read before: Use Grep."
+    assert Lesson("fixing a failing test", "Run it first.").render() == "- When fixing a failing test: Run it first."
+    assert Lesson("CI fails on Windows", "Check line endings.").render() == \
+        "- When CI fails on Windows: Check line endings."                 # an acronym keeps its capitals
+    assert Lesson("  when:  whenever the user says continue ", "Ask.").render() == \
+        "- When the user says continue: Ask."
+
+
 def test_search_relevance_and_score_weighting(tmp_path):
     s = store(tmp_path)
     good, _ = s.add(Lesson("running pytest tests", "run python -m pytest -q from the repo root"))

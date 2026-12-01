@@ -20,7 +20,9 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -32,6 +34,65 @@ MAX_FILE_BYTES = 10 * 1024 * 1024       # bigger files are not snapshotted (and 
 SLOW_SNAPSHOT_SECONDS = 20.0            # a snapshot this slow turns shadow snapshots off (huge folders)
 EXCLUDE = [".git/", ".muyah/", "node_modules/", ".venv/", "venv/", "__pycache__/", "dist/", "build/",
            "target/", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/", ".tox/", ".next/", ".cache/"]
+# Folders where everything a person owns sits side by side: a snapshot of one is a copy of all of it
+# (a single session started in Desktop left a 1.4 GB store behind).
+BROAD_FOLDERS = {"desktop", "documents", "downloads", "pictures", "music", "videos", "onedrive"}
+TOO_BROAD = "this folder holds too much to snapshot as a whole (start MUYAH-CODE inside a project folder for that)"
+PACK_AFTER = 300                        # loose snapshot objects before they are packed (git never does it here)
+
+
+def _remove_tree(path: Path) -> None:
+    """Delete one of our own folders, git's read-only object files included (Windows refuses those as they are)."""
+    def writable_then_again(func, target, _error):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:        # still in use: what is left goes the next time
+            return
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable_then_again)
+    else:
+        shutil.rmtree(path, onerror=writable_then_again)
+
+
+def _last_used(store: Path) -> float:
+    """When a session last worked with this store: its refs and indexes are rewritten on every snapshot."""
+    newest = 0.0
+    for pattern in ("", "index-*", "refs/muyah/*", "active/*"):
+        for p in ([store] if not pattern else store.glob(pattern)):
+            try:
+                newest = max(newest, p.stat().st_mtime)
+            except OSError:
+                continue
+    return newest
+
+
+def tidy_stores(home: Path, keep_days: int = 30) -> tuple[int, int]:
+    """Remove the snapshot stores no session has used for `keep_days` days. Returns (stores removed, bytes freed).
+
+    Nothing ever removed them before, so the folder only grew. A session resumed after that long can still
+    rewind its conversation, and files it changes from then on; its older file states are gone."""
+    removed = freed = 0
+    oldest = time.time() - keep_days * 86400
+    try:
+        stores = [d for d in (home / "rewind").iterdir() if d.is_dir() and not d.name.startswith("_")]
+    except OSError:
+        return 0, 0
+    for store in stores:
+        if _last_used(store) >= oldest:
+            continue
+        size = 0
+        for root, _dirs, files in os.walk(store):
+            for name in files:
+                try:
+                    size += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    continue
+        _remove_tree(store)
+        if not store.exists():
+            removed, freed = removed + 1, freed + size
+    return removed, freed
 
 
 @dataclass
@@ -71,14 +132,24 @@ class ShadowRepo:
         self.skipped: list[str] = []   # large files left out of the last snapshot
 
     @staticmethod
-    def usable(project: Path, home: Path) -> bool:
-        """git is installed and the folder is a sensible project (not a whole drive or home)."""
+    def unusable_reason(project: Path, home: Path) -> str:
+        """Why whole-folder snapshots are off for this folder ("" when they are on): git is missing, or the
+        folder is not a project but a place that holds everything (a drive, home, Desktop, Documents...)."""
         if not shutil.which("git"):
-            return False
-        p = project.resolve()
-        return p.parent != p and p != Path.home().resolve() and p != home.resolve()
+            return "git is not installed"
+        p, user = project.resolve(), Path.home().resolve()
+        if p.parent == p or p == user or p == home.resolve():
+            return TOO_BROAD
+        in_user = p.parent == user or (p.parent.parent == user and p.parent.name.lower().startswith("onedrive"))
+        if in_user and p.name.lower().split(" ")[0] in BROAD_FOLDERS:      # "OneDrive - Company" counts too
+            return TOO_BROAD
+        return ""
 
-    def _git(self, *args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
+    @staticmethod
+    def usable(project: Path, home: Path) -> bool:
+        return not ShadowRepo.unusable_reason(project, home)
+
+    def _command(self, *args: str) -> tuple[list[str], dict, dict]:
         cmd = ["git", f"--git-dir={self.git_dir}", f"--work-tree={self.project}",
                "-c", f"core.hooksPath={self.hooks_dir}", "-c", "commit.gpgsign=false",
                "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.longpaths=true",
@@ -88,11 +159,44 @@ class ShadowRepo:
         env["GIT_OPTIONAL_LOCKS"] = "0"
         env["GIT_INDEX_FILE"] = str(self.index)   # this session's own index
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        return cmd, env, kwargs
+
+    def _git(self, *args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
+        cmd, env, kwargs = self._command(*args)
         res = subprocess.run(cmd, cwd=str(self.project), capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=timeout, env=env, **kwargs)
         if check and res.returncode != 0:
             raise RuntimeError(f"git {' '.join(args[:2])}: {res.stderr.strip()[:300]}")
         return res
+
+    def loose_objects(self) -> int:
+        """Snapshot objects that are not packed yet (counted without starting git)."""
+        total = 0
+        try:
+            for folder in (self.git_dir / "objects").iterdir():
+                if len(folder.name) == 2 and folder.is_dir():
+                    total += sum(1 for _ in folder.iterdir())
+        except OSError:
+            return 0
+        return total
+
+    def pack(self, min_loose: int = PACK_AFTER, wait: bool = False) -> bool:
+        """Pack the snapshots once many have piled up; True if packing was started.
+
+        Automatic packing is off (gc.auto=0, so a snapshot never stalls a turn), which meant nothing was ever
+        packed: every version of every file stayed a separate file. Every snapshot stays reachable through
+        its session's ref, so packing loses none of them. It runs on its own unless `wait` is set."""
+        if not (self.git_dir / "HEAD").exists() or self.loose_objects() < min_loose:
+            return False
+        cmd, env, kwargs = self._command("gc", "--quiet")
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(self.project), env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **kwargs)
+            if wait:
+                proc.wait(timeout=600)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return True
 
     def ensure(self) -> None:
         if (self.git_dir / "HEAD").exists():
@@ -207,11 +311,11 @@ class Rewind:
     def __init__(self, home: Path, project: Path, session=None):
         self.session = session
         key = getattr(session, "id", "") or f"pid{os.getpid()}"
-        self.shadow = ShadowRepo(home, project, key) if ShadowRepo.usable(project, home) else None
+        self.disabled_reason = ShadowRepo.unusable_reason(project, home)
+        self.shadow = None if self.disabled_reason else ShadowRepo(home, project, key)
         self.files = Checkpoints()        # always kept: the fallback without git, and a cheap per-file log
         self.points: list[Point] = []
         self.epoch = 0
-        self.disabled_reason = "" if self.shadow else "git is not available (or the folder is too broad)"
         self._pending: threading.Thread | None = None
         self._lock = threading.Lock()
         self.project = project.resolve()
@@ -241,8 +345,10 @@ class Rewind:
         return self.shadow.others_active() if self.shadow is not None else 0
 
     def close(self) -> None:
-        if self.shadow is not None:
-            self.shadow.mark_done()
+        shadow = self.shadow              # a snapshot still running in the background may switch it off meanwhile
+        if shadow is not None:
+            shadow.mark_done()
+            shadow.pack()                 # in the background, and only when enough snapshots have piled up
 
     def begin_turn(self, prompt: str, msg_index: int) -> Point:
         """Called before a turn. The snapshot runs in the background (the model is thinking anyway);

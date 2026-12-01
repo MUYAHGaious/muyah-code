@@ -59,6 +59,34 @@ def test_find_tools_switches_tools_on_for_the_next_request(project):
     assert res.text == "Planned." and app.agent.ctx.todos[0]["content"] == "Fix the bug"
 
 
+def test_a_hidden_tool_called_by_name_is_switched_on_instead_of_failing(project):
+    """Models know TodoWrite, WebFetch and Agent by name and call them without find_tools first. That used to
+    fail with "unknown tool" and cost a whole reply (four times in one user's logs)."""
+    script = [
+        reply("", [{"name": "TodoWrite", "arguments": {"todos": [
+            {"content": "Fix the bug", "status": "in_progress", "activeForm": "Fixing the bug"}]}}]),
+        reply("Planned."),
+    ]
+    with FakeOpenAI(script, models=SMALL_WINDOW) as srv:
+        app = make_app(srv, project)
+        res = app.run_prompt("plan it")
+        app.shutdown()
+    result = [m for m in srv.requests[1]["messages"] if m["role"] == "tool"][-1]["content"]
+    assert "unknown tool" not in result and app.agent.ctx.todos[0]["content"] == "Fix the bug"
+    assert "TodoWrite" in [t["function"]["name"] for t in srv.requests[1]["tools"]]     # and it stays on
+    assert res.text == "Planned."
+
+
+def test_a_tool_that_does_not_exist_is_still_an_error_in_lean_mode(project):
+    script = [reply("", [{"name": "LaunchRocket", "arguments": {}}]), reply("Sorry.")]
+    with FakeOpenAI(script, models=SMALL_WINDOW) as srv:
+        app = make_app(srv, project)
+        app.run_prompt("go")
+        app.shutdown()
+    result = [m for m in srv.requests[1]["messages"] if m["role"] == "tool"][-1]["content"]
+    assert "unknown tool 'LaunchRocket'" in result
+
+
 def test_lean_prompt_keeps_the_essentials_and_caps_instructions(project, tmp_path):
     (project / "MUYAH.md").write_text("Use tabs.\n" + "x" * 9000)
     with FakeOpenAI([], models=SMALL_WINDOW) as srv:

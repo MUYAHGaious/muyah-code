@@ -26,6 +26,9 @@ class ToolRegistry:
     def __init__(self, tools: list[Tool] | None = None):
         self._tools: dict[str, Tool] = {}
         self._lookup: dict[str, str] = {}
+        # (name) -> a tool that exists but is not switched on here, or None. Lean mode sets it: a model that
+        # calls TodoWrite or WebFetch by name gets the tool, not an "unknown tool" error and a lost reply.
+        self.on_missing = None
         for t in tools or []:
             self.register(t)
 
@@ -72,6 +75,10 @@ class ToolRegistry:
 
     def validate(self, name: str, args: dict | None) -> tuple[Tool | None, dict, list[str]]:
         tool = self.get(name)
+        if tool is None and self.on_missing is not None:
+            tool = self.on_missing(name)
+            if tool is not None:
+                self.register(tool)              # it stays on for the rest of the session, like find_tools does
         if tool is None:
             return None, {}, [f"unknown tool '{name}'. Available tools: {', '.join(self.names())}"]
         clean, errors = validate_args(tool.parameters, args)
@@ -89,5 +96,15 @@ class ToolRegistry:
             result = ToolResult.error(f"Error: {tool.name} failed unexpectedly: {e.__class__.__name__}: {e}\n{tb}")
         if not isinstance(result, ToolResult):
             result = ToolResult(content=str(result))
-        result.content = truncate_middle(result.content or "(no output)", max_chars, label=f"{tool.name} output")
+        content = result.content or "(no output)"
+        if len(content) > max_chars:
+            store = ctx.service("outputs")
+            saved = None
+            if store is not None and tool.name != "Read":      # a file that was read is on disk: page through it
+                try:
+                    saved = store.save(tool.name, content)
+                except OSError:                                # a full disk must not cost the result itself
+                    saved = None
+            content = truncate_middle(content, max_chars, label=f"{tool.name} output", saved=saved)
+        result.content = content
         return result

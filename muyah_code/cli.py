@@ -583,6 +583,15 @@ def _connect(argv: list[str], console) -> int:
             console.print(f"[red]Completion test failed: {out}[/]")
             return 1
         console.print(f"[green]Completion OK[/] (model replied {out!r})")
+    if not a.context_window:
+        from muyah_code.llm.client import LLMClient
+        from muyah_code.llm.models import DEFAULT_WINDOW, known_context_window
+
+        if not LLMClient(ep.base_url, model, key).probe_context_window() and not known_context_window(model):
+            console.print(f"[yellow]This server does not say how big its context window is, so MUYAH-CODE will "
+                          f"assume {DEFAULT_WINDOW:,} tokens. If the server was started with more (colibri: its "
+                          "--ctx value), run this command again with --context-window <tokens>: a window set too "
+                          "small makes MUYAH-CODE summarise the conversation again and again.[/]")
     name = a.name or (a.engine if a.engine and profile_name_for(ep.base_url) == "colab" else
                       profile_name_for(ep.base_url))
     prof = build_profile(ep.base_url, model, key, a.context_window, a.engine)

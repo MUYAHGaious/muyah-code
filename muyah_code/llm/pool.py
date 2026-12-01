@@ -106,7 +106,7 @@ class ModelPool:
                 return fresh
             p = BY_ID[provider_id]
             fresh = Config(copy.deepcopy(self.cfg.data), self.cfg.project_root, self.cfg.home, list(self.cfg.sources))
-            for key in ("api", "engine", "context_window", "effort", "extra_headers"):
+            for key in ("api", "engine", "context_window", "effort", "extra_headers", "extra_body"):
                 fresh.data.pop(key, None)
             fresh.data.update(build_provider_profile(p, model or p.default_model))
             fresh.data.setdefault("api", "openai")

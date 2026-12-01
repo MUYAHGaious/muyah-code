@@ -7,13 +7,15 @@ Robustness features for open-weights models:
   * native function calling with automatic fallback to a strict text protocol
   * malformed/invalid calls are answered with a precise error so the model can correct itself
   * repeated identical calls are detected and broken
-  * truncated outputs (finish_reason=length) are continued or explained
+  * truncated outputs (finish_reason=length) are continued or explained; a Write cut off by the output
+    limit keeps the lines that arrived, and the model appends the rest
   * context overflow triggers emergency compaction and a retry
   * Ctrl+C leaves the transcript consistent
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import threading
@@ -31,6 +33,8 @@ from muyah_code.llm.client import (
     LLMClient,
     ToolCall,
     ToolsUnsupportedError,
+    estimate_tokens,
+    salvage_arguments,
 )
 from muyah_code.llm.toolcall_parser import parse_tool_calls
 from muyah_code.permissions import PermissionManager, suggest_rule
@@ -52,6 +56,64 @@ class TurnResult:
     error: str | None = None
     signals: list[dict] = field(default_factory=list)
     duration: float = 0.0
+
+
+@dataclass
+class CutOff:
+    """What became of a Write call the output limit cut off: `refusal` when nothing could be kept (the error
+    the model gets), otherwise `note`, added to the result of writing the lines that arrived."""
+    refusal: str = ""
+    note: str = ""
+    warning: str = ""    # for the user, once the lines are written
+    kept_key: str = ""   # the kept content this call writes (forgotten once it is written)
+
+
+# A Write whose whole content is this word (more lines may follow it) writes content that was kept from a
+# call cut short before it could run; see Agent._hold_content.
+KEPT = re.compile(r"\s*(KEPT-\d+)[ \t]*(?:\r?\n(.*))?\Z", re.DOTALL)
+
+
+def part_size(lines: int) -> int:
+    """A round number of lines for one part, from how many fit (or should fit) in one reply."""
+    return lines // 10 * 10 if lines >= 20 else max(5, lines)
+
+
+def parts_advice(lines: int) -> str:
+    return (f"Send a long file in parts of at most about {part_size(lines)} lines: the first part with a normal "
+            "Write, each next part with Write and append=true (it adds the lines at the end of the file).")
+
+
+def repeated_tail(lines: list[str]) -> tuple[int, int]:
+    """(block size, times) when the text ends with one block of up to 8 lines written 4 or more times in a
+    row, which is what a model stuck in a loop produces; (0, 0) otherwise."""
+    for size in range(1, 9):
+        block = lines[-size:]
+        if len(block) < size or not any(line.strip() for line in block):
+            continue
+        times = 1
+        while size * (times + 1) <= len(lines) and \
+                lines[len(lines) - size * (times + 1): len(lines) - size * times] == block:
+            times += 1
+        if times >= 4:
+            return size, times
+    return 0, 0
+
+
+WHY_LIMIT = "hit the output limit"
+WHY_REPEAT = "started repeating the same text and was stopped"
+
+
+def trim_repeats(lines: list[str]) -> tuple[list[str], int, int]:
+    """The lines without the copies a loop added: everything up to and including the first copy of the block
+    the text ends with over and over, then (lines in that block, how many copies there were).
+    (lines, 0, 0) when the text does not end in a loop."""
+    size, times = repeated_tail(lines)
+    if not times:
+        return lines, 0, 0
+    start = len(lines) - size * times
+    while start > 0 and lines[start - 1] == lines[start - 1 + size]:
+        start -= 1                       # the loop began before the last whole copies: find its first line
+    return lines[:start + size], size, (len(lines) - start) // size
 
 
 STOCK_OPENER = re.compile(
@@ -189,13 +251,25 @@ class _Cancelled(Exception):
     """Raised inside an abandoned model request so it stops at its next chunk."""
 
 
+def _accepts(fn, name: str) -> bool:
+    """Can `fn` be called with the keyword `name`? (model clients differ; wrappers pass **kwargs on)"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def interruptible_call(chat, messages, on_text=None, on_reasoning=None, cancel=None, **kwargs):
     """Run a model request on a worker thread and wait in short slices.
 
     A blocked network read cannot be interrupted in Python, so Ctrl+C / Esc used to take effect only when
     the server sent its next bytes (seconds, while a model thinks). Waiting here instead lets the interrupt
-    land within ~0.1 s; the abandoned request stops at its next chunk and its output is dropped."""
+    land within ~0.1 s; the abandoned request is closed at the next line the server sends (text or an empty
+    keep-alive), which stops the server generating it, and its output is dropped."""
     cancelled = threading.Event()
+    if _accepts(chat, "stopped"):
+        kwargs["stopped"] = cancelled.is_set
 
     def guard(callback):
         if callback is None:
@@ -337,6 +411,9 @@ class Agent:
         # escalate(client) -> (bigger client, "from" label, "to" label) or None (set by the app: models.py ladder)
         self.escalate = None
         self._tool_seq = 0
+        # content of Write calls that were cut short before they could run: "KEPT-1" -> (text, was it whole)
+        self._kept: dict[str, tuple[str, bool]] = {}
+        self._kept_count = 0
 
     # ------------------------------------------------------------------ events (for /viz)
 
@@ -357,8 +434,11 @@ class Agent:
         tools_msgs = [m for m in self.messages[1:] if is_tool_result_message(m)]
         convo = [m for m in self.messages[1:] if not is_tool_result_message(m)]
         c = self.context
-        self._emit("context", used=c.count(self.messages), usable=c.usable, window=c.window,
-                   parts={"system": c.count(self.messages[:1]), "conversation": c.count(convo),
+        # the same count compaction acts on: the tool list goes out with every request, so it is part of
+        # "system" (what a request always carries); "tools" are the tool results in the conversation
+        schemas = None if self.text_mode else self.registry.schemas()
+        self._emit("context", used=c.count(self.messages, schemas), usable=c.usable, window=c.window,
+                   parts={"system": c.count(self.messages[:1], schemas), "conversation": c.count(convo),
                           "tools": c.count(tools_msgs)})
 
     def _new_tool_id(self) -> int:
@@ -543,12 +623,18 @@ class Agent:
                     self._append({"role": "user", "content": "(Your last reply was empty. Continue the task, "
                                                              "or give your final answer.)"})
                     continue
+                if resp.repeated:
+                    # keep one copy of what it repeated: the whole loop in the conversation invites another one
+                    lines, size, copies = trim_repeats(resp.content.splitlines())
+                    if copies:
+                        resp.content = "\n".join(lines) + (f"\n[the same {size} line{'s' if size != 1 else ''} "
+                                                           f"came {copies} times; the reply was stopped]")
+                    self.ui.warn("The model started repeating itself, so the reply was stopped.")
                 # to_message() keeps provider-private data (e.g. Claude's thinking blocks) for replay
                 self._append({"role": "assistant", "content": resp.content} if self.text_mode else resp.to_message())
                 if resp.finish_reason == "length" and continuations < MAX_CONTINUATIONS:
                     continuations += 1
-                    self._append({"role": "user", "content": "Your reply was cut off by the output limit. "
-                                                             "Continue exactly where you stopped."})
+                    self._append({"role": "user", "content": self._cut_off_nudge(resp)})
                     continue
                 hook_hint = self._stop_hook(stop_hook_rounds)
                 if hook_hint:
@@ -558,6 +644,9 @@ class Agent:
                 result.text = resp.content
                 return
 
+            # before the message is recorded: the conversation shows a cut-off Write as it is carried out
+            cut_off = self._keep_cut_off_writes(calls, resp.repeated) if resp.finish_reason == "length" else {}
+
             # --- record the assistant message in the right shape for the protocol in use
             if self.text_mode:
                 self._append({"role": "assistant", "content": resp.content})
@@ -565,7 +654,7 @@ class Agent:
                 resp.tool_calls = calls
                 self._append(resp.to_message())
 
-            outputs = self._execute(calls, resp, result, seen, failures)
+            outputs = self._execute(calls, resp, result, seen, failures, cut_off)
             if outputs is None:  # user denied without feedback: stop and hand control back
                 result.status = "denied"
                 return
@@ -698,10 +787,22 @@ class Agent:
                     self._emit("llm_status", state=state)
                     _ui.model_status(state)
                 self.llm.on_status = on_status
+            extra = {}
+            if tools and _accepts(self.llm.chat, "on_tool_call"):
+                titles: dict[str, str] = {}
+
+                def on_tool_call(name, so_far, added, _meter=meter, _ui=self.ui, _titles=titles):
+                    """A tool call is being written: show which one and how much, instead of silence."""
+                    if _meter is not None:
+                        _meter.count(added)
+                    if name not in _titles or len(so_far) <= 1500:     # the target is in its first characters
+                        _titles[name] = self._call_title(name, so_far)
+                    _ui.tool_progress(_titles[name], len(so_far))
+                extra["on_tool_call"] = on_tool_call
             try:
                 resp = interruptible_call(self.llm.chat, self.messages, tools=tools, on_text=on_text,
                                           on_reasoning=on_reasoning, max_tokens=max_tokens, purpose=self.purpose,
-                                          cancel=self.cancel_event)
+                                          cancel=self.cancel_event, **extra)
                 opener.flush()
                 if hider:
                     hider.flush()
@@ -711,7 +812,8 @@ class Agent:
                     meter.flush()
                     self._emit("llm_end", prompt_tokens=int(resp.usage.get("prompt_tokens") or 0),
                                completion_tokens=int(resp.usage.get("completion_tokens") or 0),
-                               duration=round(time.time() - started, 3), calls=[c.name for c in resp.tool_calls])
+                               duration=round(time.time() - started, 3), calls=[c.name for c in resp.tool_calls],
+                               **({"repeated": True} if getattr(resp, "repeated", False) else {}))
                     self._emit_limits()
             except ToolsUnsupportedError as e:
                 self.ui.assistant_end()
@@ -758,6 +860,17 @@ class Agent:
                 self.context.calibrate(self.messages, tools, prompt_tokens)
             return resp
 
+    def _call_title(self, name: str, so_far: str) -> str:
+        """Write(src/app.py) for a call that is still arriving: the tool's own title, from what is there."""
+        tool = self.registry.get(name)
+        if tool is None:
+            return name
+        fields, _ = salvage_arguments(so_far[:1500])
+        try:
+            return tool.title(fields)
+        except Exception:        # a title is decoration: a half-arrived call must never break the reply
+            return tool.name
+
     def _emit_limits(self) -> None:
         """The provider's rate limits as of this reply (only when it reports them): for the live view."""
         limits = getattr(self.llm, "limits", None)
@@ -802,20 +915,178 @@ class Agent:
 
     # ------------------------------------------------------------------ tool execution
 
+    def _cut_off_nudge(self, resp: AssistantMessage) -> str:
+        """What to tell the model after a reply without tool calls that was cut short."""
+        if resp.repeated:
+            return ("Your reply started repeating the same text, so it was stopped. Do not repeat it and do not "
+                    "start over: say in a few lines what you found, or call the next tool.")
+        used = int(resp.usage.get("completion_tokens") or 0)
+        arrived = estimate_tokens(resp.content) + estimate_tokens(resp.reasoning)
+        if used - arrived > max(256, used // 2):
+            # Most of the reply never arrived. Seen with llama.cpp: 4096 tokens generated, a few words and no
+            # tool call delivered. Told to "continue", the model wrote the same thing again, six times in a row.
+            return (f"Your reply used the whole output limit ({used} tokens), but only the text above arrived. The "
+                    "rest, most likely a tool call you were still writing, was cut off, so nothing ran and nothing "
+                    "was saved. Do not send it again in one piece: it would be cut off the same way. "
+                    + parts_advice(used // 50))
+        return "Your reply was cut off by the output limit. Continue exactly where you stopped."
+
+    def _keep_cut_off_writes(self, calls: list[ToolCall], repeated: bool = False) -> dict[str, CutOff]:
+        """For a reply cut short inside a Write call (it hit the output limit, or it was stopped because it
+        kept repeating itself): keep the lines of the file that arrived.
+
+        Such a call is not valid JSON (it stops in the middle of the content), so it used to be thrown away:
+        the model wrote the whole file again and hit the limit again. Here it becomes a call for the complete
+        lines that did arrive. It then runs like any other Write (permission, hooks, checkpoint), and the model
+        is told where the file stops and to append the rest. It never replaces a file that exists, and it only
+        applies to an explicit Write call that was cut short: no other text is ever turned into a file."""
+        found: dict[str, CutOff] = {}
+        for call in calls:
+            tool = self.registry.get(call.name) if call.parse_error else None
+            if tool is not None and tool.name == "Write":
+                found[call.id] = self._keep_cut_off_write(call, repeated)
+        return found
+
+    def _keep_cut_off_write(self, call: ToolCall, repeated: bool = False) -> CutOff:
+        fields, unfinished = salvage_arguments(call.raw_arguments)
+        file_path, content = fields.get("file_path"), fields.get("content")
+        why = WHY_REPEAT if repeated else WHY_LIMIT
+        nothing = f"Error: your reply {why}, so this Write call was cut off. Nothing was saved"
+        budget_lines = self.context.max_output // 50
+        if not isinstance(content, str):
+            return CutOff(refusal=f"{nothing}." + ("" if repeated else " " + parts_advice(budget_lines)))
+        no_path = unfinished == "file_path" or not isinstance(file_path, str) or not file_path.strip()
+        arrived = len(content)
+        if unfinished == "content":
+            content = content[:content.rfind("\n") + 1]          # its last line is not finished: leave it out
+        size = copies = 0
+        if repeated:                                             # a loop: one copy of what it repeated is enough
+            trimmed, size, copies = trim_repeats(content.splitlines(keepends=True))
+            content = "".join(trimmed)
+        kept = content.splitlines()
+        if not kept:
+            return CutOff(refusal=f"{nothing}: not one complete line arrived ({arrived:,} characters without a "
+                                  "line break). Write the file with shorter lines."
+                                  + ("" if repeated else " " + parts_advice(budget_lines)))
+        fits = len(kept) * 7 // 10                               # a part that leaves room to spare next time
+        whole = unfinished != "content"
+        if no_path:
+            # Some servers give the arguments as content, file_path, append (llama.cpp with Qwen does): cut
+            # short, the call has all its content and no name. Keep it, and ask only for the name.
+            return self._hold_content(content, kept, whole, fits, size, copies,
+                                      f"your reply {why} before the file_path of this Write call arrived, so "
+                                      "nothing is written yet.")
+        append = str(fields.get("append")).lower() == "true"
+        path = self.ctx.resolve(file_path)
+        name = self.ctx.rel(path)
+        if not append and path.exists():
+            return self._hold_content(content, kept, whole, fits, size, copies,
+                                      f"your reply {why}, so this Write call was cut off. {name} already exists, "
+                                      "and a call that was cut off never replaces a file, so nothing is written "
+                                      "yet.")
+        call.arguments = {"file_path": file_path, **({"append": True} if append else {}), "content": content}
+        call.raw_arguments = json.dumps(call.arguments)
+        call.parse_error = None
+        if unfinished != "content":
+            return CutOff(note=f"\n\n[Your reply {why} right after the content of this call, which arrived whole. "
+                               "If more was meant to follow, add it with append=true.]")
+        n = len(kept)
+        lines = f"{n} line{'s' if n != 1 else ''}"
+        tail = "\n".join("    " + line[:160] for line in kept[-3:])
+        resume = f"Continue now: call Write with file_path \"{file_path}\", append=true and only the lines that come "
+        if repeated:
+            what = (f"the same {size} line{'s' if size != 1 else ''} came {copies} times, one copy was kept, and "
+                    f"{lines} were saved" if copies else f"{lines} were saved and the repeating part was left out")
+            note = (f"\n\n[Your reply {why} while writing this call, so {name} is INCOMPLETE: {what}. It now ends "
+                    f"with:\n{tail}\n{resume}after these. Do not write those lines again: finish that list or "
+                    "block and go on with the rest of the file.]")
+            return CutOff(note=note, warning=f"The model started repeating itself inside Write({name}): the reply "
+                                             f"was stopped and {lines} were kept. It is asked to go on from there.")
+        note = (f"\n\n[Your reply {why} while writing this call, so {name} is INCOMPLETE: "
+                + (f"only {lines} of this part arrived and were added" if append
+                   else f"only the first {lines} arrived and were saved")
+                + f". It now ends with:\n{tail}\n{resume}after these. Do not repeat saved lines, and do not "
+                  f"send the file again from the start. Keep each call to at most about {part_size(fits)} lines "
+                  "so that it is not cut off again, and go on until the file is complete.")
+        size, times = repeated_tail(kept)
+        if times:
+            note += (f" Warning: the saved text ends with the same {size} line{'s' if size != 1 else ''} repeated "
+                     f"{times} times, as when writing gets stuck in a loop. Do not continue that pattern: finish "
+                     "that list or block and write what comes after it.")
+        return CutOff(note=note + "]", warning=f"The reply hit the output limit inside Write({name}): the {lines} "
+                                               "that arrived were kept, and the model is asked to append the rest.")
+
+    def _hold_content(self, content: str, kept: list[str], whole: bool, fits: int, size: int, copies: int,
+                      why_not_written: str) -> CutOff:
+        """Keep the content of a Write that was cut short and could not run, under a short name the model can
+        give back as the content of its next Write. Generating it took minutes; asking for it again would
+        take them a second time (and hit the same limit)."""
+        self._kept_count += 1
+        key = f"KEPT-{self._kept_count}"
+        self._kept[key] = (content, whole)
+        n = len(kept)
+        lines = f"{n} line{'s' if n != 1 else ''}"
+        tail = "\n".join("    " + line[:160] for line in kept[-3:])
+        what = f"All {lines} of its content had arrived and" if whole else f"The {lines} of content that had arrived"
+        loop = f" (the same {size} line{'s' if size != 1 else ''} came {copies} times; one copy is kept)" if copies else ""
+        return CutOff(refusal=(
+            f"Error: {why_not_written} {what} are kept as {key}{loop}. They end with:\n{tail}\n"
+            f"Do not write them again. Call Write now with the file_path, with append=true if they continue a "
+            f"file (without it they replace the file), and with content set to exactly {key}: the kept lines "
+            "are written for you."
+            + ("" if whole else f" After that, continue the file with append=true, at most about "
+                                f"{part_size(fits)} lines per call.")
+            + " In later calls give file_path before content, so that a call that is cut off still says which "
+              "file it is for."))
+
+    def _use_kept(self, args: dict) -> tuple[dict, CutOff | None, str]:
+        """A Write whose content is KEPT-n: the kept text takes its place. Returns (args, what to add to the
+        result, error). The text stays kept until it has really been written."""
+        match = KEPT.match(args["content"])
+        if match is None:
+            return args, None, ""
+        key, more = match.group(1), match.group(2) or ""
+        held = self._kept.get(key)
+        if held is None and more.strip():
+            return args, None, ""            # real text that happens to start with such a line: write it as it is
+        if held is None:                     # the bare word is never a file's content: do not write it
+            return args, None, (f"Error: {key} is no longer kept (it has been written already, or the session was "
+                                "restarted). Give the content itself. " + parts_advice(self.context.max_output // 50))
+        text, whole = held
+        args = {**args, "content": text + more}
+        if whole and not more:
+            return args, CutOff(kept_key=key), ""
+        lines = (text + more).splitlines()
+        tail = "\n".join("    " + line[:160] for line in lines[-3:])
+        name = self.ctx.rel(self.ctx.resolve(str(args.get("file_path", ""))))
+        note = (f"\n\n[The kept lines were written, and {name} is still INCOMPLETE. It now ends with:\n{tail}\n"
+                f"Continue now: call Write with file_path \"{args.get('file_path', '')}\", append=true and only the "
+                "lines that come after these. Do not repeat saved lines. Keep each call to at most about "
+                f"{part_size(len(text.splitlines()) * 7 // 10)} lines, and go on until the file is complete.]")
+        return args, CutOff(note=note, kept_key=key), ""
+
     def _execute(self, calls: list[ToolCall], resp: AssistantMessage, result: TurnResult,
-                 seen: dict[str, int], failures: dict[str, str]) -> list[ToolResult] | None:
+                 seen: dict[str, int], failures: dict[str, str],
+                 cut_off: dict[str, CutOff] | None = None) -> list[ToolResult] | None:
+        cut_off = cut_off or {}
+        self.ctx.max_output_chars = self._max_output()     # Read pages a big file to fit, instead of losing its middle
         outputs: list[ToolResult | None] = [None] * len(calls)
         prepared: list[tuple[int, Tool, dict]] = []
         for i, call in enumerate(calls):
             result.tool_calls += 1
             if call.parse_error or call.name == "__invalid__":
                 self.escalation.malformed_call()
-                hint = ""
-                if resp.finish_reason == "length":
-                    hint = (" Your reply hit the output token limit, so the call was cut off. Write large files in "
-                            "smaller pieces: create the file with part of the content, then append with Edit.")
-                outputs[i] = ToolResult.error(f"Error: could not parse your call to {call.name}: {call.parse_error}."
-                                              f"{hint} Send the call again with valid JSON arguments.")
+                if call.id in cut_off:
+                    message = cut_off[call.id].refusal
+                elif resp.finish_reason == "length":
+                    message = (f"Error: your reply {WHY_REPEAT if resp.repeated else WHY_LIMIT}, so your call to "
+                               f"{call.name} was cut off and did not run ({call.parse_error}). "
+                               + ("Do not send the same text again." if resp.repeated else
+                                  "Make the call smaller. " + parts_advice(self.context.max_output // 50)))
+                else:
+                    message = (f"Error: could not parse your call to {call.name}: {call.parse_error}. "
+                               "Send the call again with valid JSON arguments.")
+                outputs[i] = ToolResult.error(message)
                 continue
             tool, args, errors = self.registry.validate(call.name, call.arguments)
             if tool is None or errors:
@@ -826,6 +1097,13 @@ class Agent:
                     (f" Expected parameters schema: {schema}" if schema else ""))
                 continue
             call.name = tool.name
+            if tool.name == "Write" and isinstance(args.get("content"), str):
+                args, using_kept, error = self._use_kept(args)
+                if error:
+                    outputs[i] = ToolResult.error(error)
+                    continue
+                if using_kept is not None:
+                    cut_off[call.id] = using_kept
             sig = tool.name + ":" + json.dumps(args, sort_keys=True, default=str)
             seen[sig] = seen.get(sig, 0) + 1
             if seen[sig] >= REPEAT_STOP:
@@ -886,6 +1164,17 @@ class Agent:
             if seen.get(sig, 0) >= REPEAT_WARN and result.status != "loop":
                 res.content += (f"\n\n[Note: you have made this exact {tool.name} call {seen[sig]} times and the "
                                 "result will not change. Try a different approach.]")
+            cut = cut_off.get(calls[i].id)
+            if cut is not None and res.is_error:
+                res.content += ("\n\n[This call had also been stopped because it kept repeating the same text.]"
+                                if resp.repeated else
+                                "\n\n[This call had also been cut off by the output limit: only part of its content "
+                                "arrived. " + parts_advice(self.context.max_output // 50) + "]")
+            elif cut is not None:
+                res.content += cut.note
+                if cut.warning:
+                    self.ui.warn(cut.warning)
+                self._kept.pop(cut.kept_key, None)       # written: the same text is not handed out twice
             nested = self.ctx.service("nested_instructions")
             if nested is not None and not res.is_error and args.get("file_path"):
                 extra = nested.for_path(self.ctx.resolve(str(args["file_path"])))

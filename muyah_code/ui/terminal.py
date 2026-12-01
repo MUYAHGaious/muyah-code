@@ -302,6 +302,7 @@ class TerminalUI(UI):
         self.input_status = None   # () -> (label, description, color) for the status line under the box
         self.model_name = ""     # shown while waiting for the provider (set by the REPL)
         self._sent_at = 0.0      # when the current request left; 0 once its first byte arrived
+        self._call = None        # the tool call the model is writing now: (title, characters so far, since when)
         # One spinner for the whole live area. A Rich Spinner picks its frame from how long it has
         # existed: building a new one on every refresh froze the animation on its first frame.
         self._spinner = Spinner("dots")
@@ -354,6 +355,15 @@ class TerminalUI(UI):
             # the request is out and nothing has come back yet: say so (slow providers queue requests)
             label = f"Waiting for {self.model_name or 'the model'}"
             parts.append(f"sent {time.monotonic() - self._sent_at:.0f}s ago")
+        elif self._call is not None and self._phase in ("thinking", "writing"):
+            # the model is writing a tool call, which prints nothing: without this a long file looked like
+            # minutes of "thinking", and people interrupted work that was going fine
+            title, chars, since = self._call
+            label = f"Writing {title if len(title) <= 60 else title[:57] + '...'}"
+            parts.append(f"{chars:,} chars")
+            gen_time = time.monotonic() - since
+            if gen_time > 1:
+                parts.append(f"{chars / 3.5 / gen_time:.0f} tok/s")
         elif self._phase == "thinking":
             label = THINKING_WORDS[int(elapsed // WORD_SECONDS) % len(THINKING_WORDS)]
         elif self._phase == "writing":
@@ -736,9 +746,16 @@ class TerminalUI(UI):
         elif state == "first_token":
             self._sent_at = 0.0
 
+    def tool_progress(self, title: str, chars: int) -> None:
+        """The model is writing a tool call: the status line names it and counts what has arrived."""
+        previous = self._call[1] if self._call else 0
+        self._turn_chars += max(0, chars - previous)
+        self._call = (title, chars, self._call[2] if self._call else time.monotonic())
+
     def assistant_start(self) -> None:
         self._tool = None
         self._sent_at = 0.0
+        self._call = None
         self._chars = 0
         self._reasoning_chars = 0
         self._stream = None
@@ -818,6 +835,7 @@ class TerminalUI(UI):
             self._start_live("Working")
 
     def assistant_end(self) -> None:
+        self._call = None
         if self._stream is not None:
             self._stream.update("", final=True)
             self._stream = None

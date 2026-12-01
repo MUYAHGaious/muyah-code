@@ -154,6 +154,10 @@ class App:
         self.shell = detect_shell(cfg.get("shell", "auto"))
         self.git_status = git_snapshot(self.cwd)
         self.jobs = JobManager()
+        from muyah_code.tools.base import OutputStore
+
+        self.outputs = OutputStore(self.home / "outputs")     # whole outputs too long for the conversation
+        self.outputs.prune()
 
         self.learning_enabled = bool(cfg.get("learning.enabled", True))
         project_lessons = self.root / ".muyah" / "lessons.jsonl"
@@ -194,9 +198,15 @@ class App:
             self.session = Session(sdir) if persist_session else None
         if self.session:
             self.session.start({"cwd": str(self.cwd), "model": self.llm.model, "version": __version__})
-        from muyah_code.rewind import Rewind
+        from muyah_code.rewind import Rewind, tidy_stores
 
         self.rewind = Rewind(self.home, self.root, self.session)
+        keep_days = int(cfg.get("rewind.keep_days", 30) or 0)
+        if keep_days > 0:      # nothing ever removed old snapshot stores: one had reached 1.4 GB
+            removed, freed = tidy_stores(self.home, keep_days)
+            if removed:
+                ui.info(f"Removed {removed} snapshot store{'s' if removed != 1 else ''} that no session had used "
+                        f"for {keep_days}+ days ({freed / 2**20:,.0f} MB freed).")
         self.checkpoints = self.rewind.files  # per-file snapshots (the fallback without git)
         self.resume_display = resume_meta.get("display") or []   # the whole conversation, for the screen
         self.imported_ids = list(resume_meta.get("imported") or [])
@@ -507,6 +517,7 @@ class App:
     def _make_ctx(self, ui: UI, depth: int) -> ToolContext:
         ctx = ToolContext(cwd=self.cwd, project_root=self.root, config=self.cfg, depth=depth, headless=self.headless)
         ctx.services.update({
+            "outputs": self.outputs,
             "ui": ui, "llm": self.summarizer, "skills": self.skills, "jobs": self.jobs, "budget": self.budget,
             "models": self.models, "vision": self.sees_images, "permissions": self.permissions,
             "nested_instructions": self.nested,
@@ -523,6 +534,7 @@ class App:
                 text_protocol=TEXT_PROTOCOL_INSTRUCTIONS if text_mode else "",
                 git_status=self.git_status, extra=extra, subagent=subagent,
                 lean=self.prompt_profile == "lean", skill_names=self.skills.names(),
+                max_output=self.context.max_output,
             ))
         return build
 
@@ -669,6 +681,7 @@ class App:
         if not explicit:
             self.cfg.set("context_window", 0)
         self.window, self.window_source = resolve_context_window(self.cfg, self.llm)
+        self._window_warned = False              # another model or server: a guessed window is said again
         self.context.set_window(self.window, int(self.cfg.get("max_tokens", 4096)))
         self.context.ratio, self.context.calibrated = 1.0, False
         self.ctx.services["context_window"] = self.window
@@ -774,7 +787,23 @@ class App:
             return prompt
         return prompt + "\n\n" + "\n\n".join(blocks)
 
+    _window_warned = False
+
+    def _warn_guessed_window(self) -> None:
+        """Say once that the context window is a guess. Nothing else shows it, and a guess that is too small
+        makes compaction run again and again: 575 calls ran on an assumed 16k against a server with 131k."""
+        if self._window_warned or self.window_source != "default":
+            return
+        self._window_warned = True
+        profile = self.cfg.get("profile")
+        key = f"profiles.{profile}.context_window" if profile else "context_window"
+        self.ui.warn(f"The server does not say how big its context window is, and {self.llm.model} is not a model "
+                     f"MUYAH-CODE knows, so it assumes {self.window:,} tokens. If the server has more (colibri: its "
+                     f"--ctx value), say so once, in a terminal: muyah config set {key} <tokens>  "
+                     "A window set too small makes MUYAH-CODE summarise the conversation again and again.")
+
     def run_prompt(self, prompt: str) -> TurnResult:
+        self._warn_guessed_window()
         self._learn_from_previous(prompt)
         start_index = len(self.agent.messages)
         self.agent.llm = self.llm                     # an escalation lasts one turn
@@ -829,7 +858,8 @@ class App:
         return self.agent.compact(focus=focus)
 
     def context_usage(self) -> tuple[int, int]:
-        tools = None if self.agent.text_mode else self.registry.schemas()
+        # the agent's own tool list: in lean mode it sends 6 tools, not the full registry
+        tools = None if self.agent.text_mode else self.agent.registry.schemas()
         return self.context.count(self.agent.messages, tools), self.context.usable
 
     def undo(self) -> str:

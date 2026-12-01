@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,6 +38,18 @@ class ToolResult:
         return cls(content=message, is_error=True, summary=message.splitlines()[0][:160] if message else "error")
 
 
+def from_git_bash(path: str, temp_dir: str) -> str | None:
+    """A Git Bash path as Windows needs it: /c/Users/me -> C:/Users/me, /tmp/x -> <temp folder>/x.
+    None for anything else (other POSIX paths have no fixed place on Windows)."""
+    p = path.replace("\\", "/")
+    drive = re.match(r"^/([a-zA-Z])(?:/|$)", p)
+    if drive:
+        return f"{drive.group(1).upper()}:/{p[3:]}"
+    if p == "/tmp" or p.startswith("/tmp/"):
+        return temp_dir.rstrip("/\\") + p[4:]
+    return None
+
+
 @dataclass
 class ToolContext:
     cwd: Path
@@ -45,9 +61,17 @@ class ToolContext:
     services: dict[str, Any] = field(default_factory=dict)
     depth: int = 0
     headless: bool = False
+    # the most characters one tool result may put in the conversation (0 = unknown); set by the loop
+    max_output_chars: int = 0
 
     def resolve(self, path: str) -> Path:
-        p = Path(str(path).strip().strip("'\"")).expanduser()
+        text = str(path).strip().strip("'\"")
+        if os.name == "nt" and text.startswith("/"):
+            # a Git Bash path: the model wrote /tmp/x.js with a command and now reads it with a file tool
+            mapped = from_git_bash(text, tempfile.gettempdir())
+            if mapped is not None and (mapped[1:3] != ":/" or os.path.exists(mapped[:3])):
+                text = mapped
+        p = Path(text).expanduser()
         if not p.is_absolute():
             p = self.cwd / p
         return p.resolve()
@@ -102,14 +126,50 @@ class Tool:
         }
 
 
-def truncate_middle(text: str, limit: int, label: str = "output") -> str:
-    """Keep the head and tail: errors usually appear at the end, context at the start."""
+class OutputStore:
+    """Whole tool outputs that were too long for the conversation, kept as files the model can Read or Grep.
+
+    Cutting the middle out of a long output lost it: the model had to run the command again (a slow test
+    suite, a build) or carried on without what was in the gap. Files older than `keep_days` are removed."""
+
+    def __init__(self, directory: Path, keep_days: int = 7):
+        self.directory = Path(directory)
+        self.keep_days = keep_days
+        self._count = 0
+
+    def save(self, tool: str, text: str) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._count += 1
+        name = re.sub(r"[^A-Za-z0-9_-]+", "_", tool)[:40]
+        path = self.directory / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{self._count}-{name}.txt"
+        path.write_text(text, encoding="utf-8", errors="replace")
+        return path
+
+    def prune(self) -> None:
+        if not self.directory.is_dir():
+            return
+        oldest = time.time() - self.keep_days * 86400
+        for f in self.directory.glob("*.txt"):
+            try:
+                if f.stat().st_mtime < oldest:
+                    f.unlink()
+            except OSError:        # in use, or already gone: the next start tries again
+                continue
+
+
+def truncate_middle(text: str, limit: int, label: str = "output", saved: Path | None = None) -> str:
+    """Keep the head and tail: errors usually appear at the end, context at the start.
+    saved: the file that holds the whole text, named in the gap so the model can read what was left out."""
     if len(text) <= limit:
         return text
     head = int(limit * 0.4)
     tail = limit - head
     omitted = len(text) - head - tail
-    return f"{text[:head]}\n\n... [{omitted} characters of {label} omitted] ...\n\n{text[-tail:]}"
+    gap = f"{omitted} characters of {label} omitted"
+    if saved is not None:
+        gap = (f"{omitted} characters of {label} left out here. The whole output is saved in {saved} - Read it "
+               "with offset and limit, or Grep it, instead of running the command again")
+    return f"{text[:head]}\n\n... [{gap}] ...\n\n{text[-tail:]}"
 
 
 def validate_args(schema: dict, args: Any) -> tuple[dict, list[str]]:

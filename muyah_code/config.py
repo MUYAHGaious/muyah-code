@@ -48,6 +48,13 @@ DEFAULTS: dict[str, Any] = {
     "learning": {"enabled": True, "max_lessons_in_prompt": 5, "reflect": True},
     "compat": {"claude_skills": True, "claude_md": True},
     "extra_headers": {},
+    # sent in the body of every request to an OpenAI-compatible server: settings only that server understands,
+    # e.g. {"top_k": 20, "min_p": 0, "chat_template_kwargs": {"enable_thinking": false}} (llama.cpp: no thinking)
+    "extra_body": {},
+    # stop a streamed reply that repeats the same text over and over, instead of letting it reach the output limit
+    "repeat_guard": True,
+    # /rewind snapshots of a project that no session has used for this many days are removed (0 = keep forever)
+    "rewind": {"keep_days": 30},
     "theme": "teal",
     # engine preset applied by `muyah connect --engine` / `muyah serve` (see backends.ENGINE_PRESETS)
     "engine": None,

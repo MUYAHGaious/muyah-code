@@ -10,14 +10,31 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def reply(content: str = "", tool_calls: list[dict] | None = None, finish: str | None = None,
-          prompt_tokens: int | None = None, think: float = 0.0, cached_tokens: int = 0) -> dict:
-    """tool_calls: [{"name": "Read", "arguments": {...}, "extra": {provider fields}}]. think: seconds to wait before streaming (demos)."""
+          prompt_tokens: int | None = None, think: float = 0.0, cached_tokens: int = 0,
+          completion_tokens: int = 10, keepalives: int = 0) -> dict:
+    """tool_calls: [{"name": "Read", "arguments": {...}, "extra": {provider fields}}]. think: seconds to wait before streaming (demos).
+    keepalives: empty events sent first, 50 ms apart, like colibri while it writes a tool call or reads a prompt."""
     return {"content": content, "tool_calls": tool_calls or [], "finish": finish, "prompt_tokens": prompt_tokens,
-            "think": think, "cached_tokens": cached_tokens}
+            "think": think, "cached_tokens": cached_tokens, "completion_tokens": completion_tokens,
+            "keepalives": keepalives}
 
 
 def error(status: int, message: str) -> dict:
     return {"error": status, "message": message}
+
+
+def broken_arguments(messages: list[dict]) -> str | None:
+    """llama.cpp parses the arguments of every tool call in the conversation it is sent, and refuses the whole
+    request when one of them is not JSON (common/chat.cpp, func_args_not_string). The reason, or None."""
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            arguments = (call.get("function") or {}).get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    json.loads(arguments)
+                except json.JSONDecodeError as e:
+                    return f"Failed to parse tool call arguments as JSON: {e}"
+    return None
 
 
 class FakeOpenAI:
@@ -28,6 +45,8 @@ class FakeOpenAI:
         self.script = list(script or [])
         self.models = models or [{"id": "fake-model", "object": "model", "max_model_len": 32768}]
         self.requests: list[dict] = []
+        self.rejected: list[dict] = []  # requests refused for a tool call whose arguments are not JSON
+        self.disconnected = False       # a client closed its connection while a reply was still streaming
         self.require_key = require_key
         self.default = reply("(script exhausted)")
         server = self
@@ -70,6 +89,11 @@ class FakeOpenAI:
                 if not self.path.rstrip("/").endswith("/chat/completions"):
                     self._json(404, {"error": {"message": "not found"}})
                     return
+                broken = broken_arguments(body.get("messages") or [])
+                if broken:   # like llama.cpp: the request is refused and nothing is generated
+                    server.rejected.append(body)
+                    self._json(500, {"error": {"code": 500, "message": broken, "type": "server_error"}})
+                    return
                 server.requests.append(body)
                 step = server.script.pop(0) if server.script else server.default
                 if "error" in step:
@@ -82,7 +106,8 @@ class FakeOpenAI:
                 finish = step["finish"] or ("tool_calls" if calls else "stop")
                 # realistic default: ~4 chars per token over the whole request
                 ptoks = step["prompt_tokens"] or max(1, len(json.dumps(body["messages"])) // 4)
-                usage = {"prompt_tokens": ptoks, "completion_tokens": 10, "total_tokens": ptoks + 10}
+                ctoks = step.get("completion_tokens", 10)
+                usage = {"prompt_tokens": ptoks, "completion_tokens": ctoks, "total_tokens": ptoks + ctoks}
                 if step.get("cached_tokens"):   # OpenAI-style prompt caching report
                     usage["prompt_tokens_details"] = {"cached_tokens": step["cached_tokens"]}
                 if body.get("stream"):
@@ -101,6 +126,14 @@ class FakeOpenAI:
                         self.wfile.flush()
 
                     base = {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": body["model"]}
+                    try:
+                        for _ in range(step.get("keepalives") or 0):
+                            time.sleep(0.05)
+                            send({**base, "choices": [{"index": 0, "delta": {"reasoning_content": ""},
+                                                       "finish_reason": None}]})
+                    except OSError:             # the client hung up: a real server stops generating here
+                        server.disconnected = True
+                        return
                     text = step["content"]
                     for i in range(0, len(text), 7):
                         send({**base, "choices": [{"index": 0, "delta": {"content": text[i:i + 7]},

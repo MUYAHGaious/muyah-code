@@ -56,6 +56,18 @@ def test_grep_context_lines(ctx, project):
     ("rm -rf /", False), ("ls; rm x", False), ("cat a > b", False), ("echo $(whoami)", False),
     ("find . -name '*.py'", True), ("find . -delete", False), ("pip install x", False),
     ("git config user.name bob", False), ("git config --get user.name", True),
+    # sending errors to the output or throwing output away changes nothing (refused 21 times in real plan sessions)
+    ("python --version 2>&1; echo '---'; pip --version 2>&1", True),
+    ("node --version 2>/dev/null; npm --version", True),
+    ("find . -maxdepth 3 2>/dev/null", True), ("git status 2>&1 | head -20", True),
+    ("ls -la >/dev/null 2>&1", True), ('which python pip 2>&1; echo "exit: $?"', True),
+    # but a redirect into a file still writes, wherever it stands
+    ("ls 2>errors.log", False), ("ls 2>&1 > out.txt", False), ("cat a >> b", False), ("ls &> all.txt", False),
+    ("ls >&1x", False), ("ls 2>/dev/null/../x", False), ("ls > null", False),
+    ("cat < in.txt > out.txt", False), ('echo "$(whoami)"', False), ("echo `date`", False),
+    ("echo $HOME > x", False),
+    # -m runs a module: a file of that name in the project folder would run instead of the real one
+    ("python -m pip --version", False), ("python -m pip install x", False), ("python -m http.server", False),
 ])
 def test_read_only_detection(cmd, ok):
     assert is_read_only_command(cmd) is ok

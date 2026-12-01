@@ -96,6 +96,15 @@ class ContextManager:
     def needs_compaction(self, messages: list[dict], tools: list[dict] | None = None) -> bool:
         return self.count(messages, tools) > self.usable * self.threshold
 
+    def room(self, messages: list[dict], tools: list[dict] | None = None) -> int:
+        """Tokens the conversation may fill before compaction starts: the trigger, minus what every request
+        carries anyway (the system prompt and the tool list), which no compaction can shrink.
+
+        Budgets are taken from this, not from the whole window: in a 16k window with 3.6k of prompt and tools,
+        a tail and a summary sized from the window left the conversation at the trigger again, and the next
+        step compacted once more (100 summaries in one user's logs, minutes each on a slow model)."""
+        return max(256, int(self.usable * self.threshold) - self.count(messages[:1], tools))
+
     # ------------------------------------------------------------------ step 1
 
     def prune(self, messages: list[dict], keep_recent: int | None = None, max_chars: int = 400) -> int:
@@ -144,14 +153,16 @@ class ContextManager:
             self.ratio = min(3.0, self.ratio * 1.25)
         work = [dict(m) for m in messages]
         before = self.count(work, tools)
-        target = int(self.usable * (0.35 if emergency else 0.5))
+        room = self.room(work, tools)
+        # afterwards the conversation takes at most half of its room, so real work fits before the next compaction
+        target = self.count(work[:1], tools) + int(room * (0.35 if emergency else 0.5))
         pruned = self.prune(work, keep_recent=1 if emergency else None)
         # In an emergency the server just proved our estimate too low, so never stop at the cheap step.
         if not focus and not emergency and self.count(work, tools) <= target:
             self.last = {"kind": "pruned", "count": pruned}
             return work, f"pruned {pruned} old tool outputs ({before} -> {self.count(work, tools)} tokens)"
 
-        split = self.split_point(work, tail_budget=int(self.usable * 0.3))
+        split = self.split_point(work, tail_budget=int(room * 0.3))
         head, tail = work[1:split], work[split:]
         if not head:
             # a single enormous turn: shrink every tool result, harder in an emergency
@@ -160,7 +171,8 @@ class ContextManager:
             self.last = {"kind": "pruned", "count": 0}
             return work, f"pruned tool outputs inside the current turn ({before} -> {self.count(work, tools)} tokens)"
 
-        summary = self._summarize(head, llm, focus, on_progress)
+        summary = self._summarize(head, llm, focus, on_progress,
+                                  limit=min(2000, self.window // 6, max(256, int(room * 0.2))))
         mechanical = summary is None
         if mechanical:
             summary = mechanical_digest(head)
@@ -192,8 +204,9 @@ class ContextManager:
                          "yours": sum(1 for m in head if is_real_user_message(m))}
         return new, f"{desc} ({before} -> {after} tokens)"
 
-    def _summarize(self, head: list[dict], llm, focus: str, on_progress=None) -> str | None:
-        """on_progress(tokens written, most it may write): the summary streams, so progress is real."""
+    def _summarize(self, head: list[dict], llm, focus: str, on_progress=None, limit: int = 0) -> str | None:
+        """on_progress(tokens written, most it may write): the summary streams, so progress is real.
+        limit: the most tokens the summary may take (a fifth of the conversation's room, at most 2000)."""
         if llm is None:
             return None
         budget_chars = int(self.usable * 0.55 * 3.5)
@@ -206,7 +219,7 @@ class ContextManager:
             {"role": "system", "content": SUMMARY_PROMPT.format(focus=focus_txt)},
             {"role": "user", "content": f"Transcript to summarize:\n\n{transcript}"},
         ]
-        limit = min(2000, self.window // 6)
+        limit = limit or min(2000, self.window // 6)
         written = [0]
 
         def progress(chunk: str) -> None:

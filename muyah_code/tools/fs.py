@@ -52,6 +52,19 @@ def mtime_ns(path: Path) -> int:
     return path.stat().st_mtime_ns
 
 
+def line_count(text: str) -> int:
+    return text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+
+
+def appended(old_text: str, content: str) -> str:
+    """`content` added at the end of `old_text` as new lines, in the file's own line endings."""
+    crlf = "\r\n" in old_text
+    if crlf and "\r\n" not in content:
+        content = content.replace("\n", "\r\n")
+    gap = "" if not old_text or old_text.endswith("\n") else ("\r\n" if crlf else "\n")
+    return old_text + gap + content
+
+
 def unified_diff(old: str, new: str, name: str, context: int = 3) -> str:
     diff = difflib.unified_diff(
         old.replace("\r\n", "\n").splitlines(), new.replace("\r\n", "\n").splitlines(),
@@ -143,7 +156,7 @@ class ReadTool(Tool):
                 text, kind = extract(path, args.get("pages"))
             except DocumentError as e:
                 raise ToolError(f"Cannot read {ctx.rel(path)}: {e}.") from e
-            return self._numbered(text, args, f"{ctx.rel(path)} ({kind}, as text)")
+            return self._numbered(text, args, f"{ctx.rel(path)} ({kind}, as text)", budget=ctx.max_output_chars)
         raw = path.read_bytes()
         editor_read = ctx.service("editor_read")
         if editor_read is not None and not is_binary(raw):
@@ -158,10 +171,13 @@ class ReadTool(Tool):
         ctx.file_state[str(path)] = mtime_ns(path)
         if not text:
             return ToolResult(f"{ctx.rel(path)} exists but is empty.", summary="empty file")
-        return self._numbered(text, args)
+        return self._numbered(text, args, budget=ctx.max_output_chars)
 
     @staticmethod
-    def _numbered(text: str, args: dict, header: str = "") -> ToolResult:
+    def _numbered(text: str, args: dict, header: str = "", budget: int = 0) -> ToolResult:
+        """budget: the most characters the result may take (0 = no limit). A file longer than that is given
+        as the whole lines that fit, with the line range, so the next page is one offset away; cutting the
+        middle out left a hole the model could only fill by guessing or by reading everything again."""
         if not text.strip():
             return ToolResult(f"{header or 'The file'}: no text in it.", summary="no text")
         lines = text.splitlines(keepends=True)
@@ -170,6 +186,14 @@ class ReadTool(Tool):
         if offset > len(lines):
             raise ToolError(f"offset {offset} is past the end of the file ({len(lines)} lines).")
         chunk = lines[offset - 1: offset - 1 + limit]
+        if budget:
+            room, fit = budget - 160 - len(header), 0          # 160: the "Showing lines..." note below
+            for line in chunk:
+                room -= min(len(line), MAX_LINE + 24) + 8      # the line-number prefix
+                if room < 0 and fit:
+                    break
+                fit += 1
+            chunk = chunk[:fit]
         body = numbered(chunk, offset)
         end = offset + len(chunk) - 1
         note = ""
@@ -185,13 +209,20 @@ class WriteTool(Tool):
     description = (
         "Create a new file or completely overwrite an existing one with the given content. "
         "Parent directories are created. For existing files you must Read them first; prefer Edit for "
-        "targeted changes. Write the COMPLETE file content - never placeholders like '... rest unchanged'."
+        "targeted changes. Write the COMPLETE file content - never placeholders like '... rest unchanged'. "
+        "A file too long for one reply is written in parts: the first part with a normal call, then each next "
+        "part with append=true, which adds the content as new lines at the end of the file. Give file_path "
+        "before content."
     )
+    # `append` comes before `content` on purpose: when the output limit cuts a call off inside the content,
+    # what arrived still says whether it was a new file or the next part of one.
     parameters = {
         "type": "object",
         "properties": {
             "file_path": {"type": "string", "description": "Path to the file"},
-            "content": {"type": "string", "description": "The full file content"},
+            "append": {"type": "boolean", "description": "Add the content at the end of the file instead of "
+                                                         "replacing the file (default false)"},
+            "content": {"type": "string", "description": "The full file content (with append: only the next part)"},
         },
         "required": ["file_path", "content"],
     }
@@ -204,9 +235,11 @@ class WriteTool(Tool):
         content = args.get("content", "")
         if path.is_file():
             try:
-                return unified_diff(read_text(path), content, ctx.rel(path))
+                old_text = read_text(path)
             except OSError:
                 return None
+            return unified_diff(old_text, appended(old_text, content) if args.get("append") else content,
+                                ctx.rel(path))
         lines = content.replace("\r\n", "\n").splitlines()
         shown = "\n".join("+" + ln for ln in lines[:60])
         return f"new file {ctx.rel(path)} ({len(lines)} lines)\n{shown}" + ("\n+..." if len(lines) > 60 else "")
@@ -214,27 +247,36 @@ class WriteTool(Tool):
     def run(self, args, ctx):
         path = ctx.resolve(args["file_path"])
         content: str = args["content"]
+        append = bool(args.get("append", False))
         if path.is_dir():
             raise ToolError(f"{args['file_path']} is a directory.")
         previous: bytes | None = None
         old_text = ""
+        name = ctx.rel(path)
         if path.exists():
-            check_fresh(path, ctx, "overwrite")
+            check_fresh(path, ctx, "append to" if append else "overwrite")
             previous = path.read_bytes()
             old_text = previous.decode("utf-8", errors="replace")
+            if append and old_text.encode("utf-8") != previous:
+                # everything already in the file is written back, so it must survive being read as text
+                raise ToolError(f"{name} is not UTF-8 text, so it cannot be appended to.")
             if "\r\n" in old_text and "\r\n" not in content:
                 content = content.replace("\n", "\r\n")
+        text = appended(old_text, content) if append and previous is not None else content
         record_checkpoint(ctx, path, previous)
-        write_text(path, content)
+        write_text(path, text)
         ctx.file_state[str(path)] = mtime_ns(path)
-        n_lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
-        name = ctx.rel(path)
+        n_lines = line_count(text)
         if previous is None:
             preview = "\n".join("+" + ln for ln in content.replace("\r\n", "\n").splitlines()[:40])
             return ToolResult(f"Created {name} ({n_lines} lines).", display=preview,
                               summary=f"Created {n_lines} lines", meta={"path": str(path), "created": True})
-        diff = unified_diff(old_text, content, name)
+        diff = unified_diff(old_text, text, name)
         added, removed = diff_stats(diff)
+        if append:
+            n = line_count(content)
+            return ToolResult(f"Appended {n} line{'s' if n != 1 else ''} to {name} (now {n_lines} lines).",
+                              display=diff, summary=f"Updated: +{added} -{removed}", meta={"path": str(path)})
         return ToolResult(f"Overwrote {name} ({n_lines} lines).", display=diff,
                           summary=f"Updated: +{added} -{removed}", meta={"path": str(path)})
 

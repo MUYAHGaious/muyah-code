@@ -55,7 +55,9 @@ TOOL_TIPS = """\
 which keeps your context small.
 - Skills are proven workflows. If one matches the task (debugging, planning, tdd, verification, code-review...), \
 load it with the Skill tool BEFORE starting and follow it.
-- Long outputs are truncated in the middle; re-run with filters (grep, head, tail, --tb=short, -q) if needed.
+- A long output is shown as its start and end, and the whole of it is saved to a file named in the gap: Read \
+or Grep that file for the rest instead of running the command again. Ask for less in the first place where you \
+can (--tb=short, -q, head, tail).
 - Need tools you do not have (a database, an API, image understanding...)? Set up an MCP server yourself with \
 McpServers (add writes the config and starts it now; no restart). Ask the user for any API key it needs.
 - The user can type MUYAH-CODE slash commands that you cannot run: /usage (tokens, cost, context), /rewind and /undo, /verify, /btw, /mcp, /model, /status. When one answers their question, tell them to type it."""
@@ -101,6 +103,7 @@ class PromptInputs:
     subagent: bool = False
     lean: bool = False        # small models: the short prompt (see agent/lean.py)
     skill_names: list[str] = field(default_factory=list)
+    max_output: int = 0       # tokens one reply can hold (0 = not stated)
 
 
 def git_snapshot(cwd: Path, max_lines: int = 20) -> str:
@@ -119,6 +122,12 @@ def git_snapshot(cwd: Path, max_lines: int = 20) -> str:
             f"Recent commits:\n{log.stdout.strip() or '(none)'}")
 
 
+def reply_lines(max_output: int) -> int:
+    """Lines of code that fit one reply with room to spare: 40 tokens a line covers dense lines (a list of
+    names measured 36), where ordinary code takes about 12."""
+    return max(20, max_output // 40 // 10 * 10)
+
+
 def environment_block(inp: PromptInputs) -> str:
     os_name = f"{platform.system()} {platform.release()}"
     lines = [
@@ -130,6 +139,12 @@ def environment_block(inp: PromptInputs) -> str:
         f"- Model: {inp.model}",
         f"- Permission mode: {inp.permission_mode}",
     ]
+    if inp.max_output:
+        # A reply that runs past the limit loses its tool call (some servers drop a cut-off call whole), so
+        # the model has to know the limit before it starts a long file, not after.
+        lines.append(f"- Longest reply: {inp.max_output:,} tokens, about {reply_lines(inp.max_output)} lines of "
+                     "code. Write a longer file in parts: the first part with Write, each next part with Write "
+                     "and append=true.")
     if inp.git_status:
         lines.append("\n# Git (snapshot at session start)\n" + inp.git_status)
     return "\n".join(lines)
