@@ -29,7 +29,9 @@ class FakeAnthropic:
                 pass
 
             def _auth_ok(self) -> bool:
-                if self.headers.get("x-api-key") == server.key:
+                # the anthropic library sends an API key as x-api-key before 2.0, as a bearer token from 2.0 on
+                if server.key in (self.headers.get("x-api-key"),
+                                  (self.headers.get("authorization") or "").removeprefix("Bearer ")):
                     return True
                 self._json(401, {"type": "error", "error": {"type": "authentication_error",
                                                             "message": "invalid x-api-key"}})
