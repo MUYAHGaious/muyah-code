@@ -85,6 +85,45 @@ def test_bundled_and_project_skills(project, isolated_home):
     assert not reg.errors
 
 
+def test_bundled_skills_cover_delegating_and_writing_skills(project, isolated_home):
+    reg = SkillRegistry.load(project, isolated_home, claude_compat=False)
+    delegation, writing = reg.get("delegation"), reg.get("skill-writing")
+    assert delegation is not None and writing is not None
+    assert delegation.description.startswith("Use when") and writing.description.startswith("Use when")
+    assert "reviewer" in delegation.body and "explore" in delegation.body       # it names the agents that exist
+    assert ".muyah/skills/" in writing.body
+    # it explains the arguments placeholder without containing it (the loader would swallow the explanation)
+    assert "$ARGUMENTS" not in writing.body and "word ARGUMENTS" in writing.render("")
+    # every bundled skill stays short: a small model reads all of it each time it is loaded
+    bundled = [s for s in reg.all() if s.source == "bundled"]
+    assert all(len(s.body) < 3200 for s in bundled), [(s.name, len(s.body)) for s in bundled if len(s.body) >= 3200]
+
+
+def test_a_skill_written_during_the_session_can_be_used_without_restarting(project, isolated_home, ctx):
+    from muyah_code.tools.meta import SkillTool
+
+    reg = SkillRegistry.load(project, isolated_home, claude_compat=False)
+    ctx.services["skills"] = reg
+    d = project / ".muyah" / "skills" / "release-notes"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: release-notes\ndescription: Use when asked for release notes\n---\n"
+                                "1. git log\n")
+    res = SkillTool().run({"skill": "release-notes"}, ctx)
+    assert "1. git log" in res.content
+    assert "release-notes" in reg.index_text()
+
+
+def test_the_reviewer_agent_is_bundled_and_read_only(project, isolated_home):
+    from muyah_code.subagents import load_agent_defs
+
+    defs, errors = load_agent_defs(project, isolated_home, claude_compat=False)
+    assert not errors
+    reviewer = defs["reviewer"]
+    assert reviewer.permission_mode == "plan"                       # it cannot change anything
+    assert not {"Write", "Edit"} & set(reviewer.tools or [])
+    assert "path:line" in reviewer.prompt
+
+
 def test_instruction_files_and_imports(project, isolated_home):
     (project / "docs").mkdir()
     (project / "docs" / "style.md").write_text("Use tabs.")

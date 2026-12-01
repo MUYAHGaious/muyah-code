@@ -20,6 +20,9 @@ description: Use to review a diff, branch, or set of files for bugs before mergi
 Verify each suspected bug before reporting it: trace the code path, or write a quick check. Drop anything you
 cannot substantiate. Do not pad the review with style nitpicks.
 
+Reviewing your own change? You tend to see what you meant, not what you wrote. For anything larger than a few
+lines, also send the diff to the `reviewer` agent (Agent tool) and check what it reports.
+
 ## Report
 For each finding: `path:line` - what is wrong - a concrete failing scenario - the suggested fix.
 Most severe first. If nothing significant is found, say so plainly.

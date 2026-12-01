@@ -83,6 +83,7 @@ class SkillRegistry:
     def __init__(self):
         self._skills: dict[str, Skill] = {}
         self.errors: list[str] = []
+        self._dirs: list[tuple[Path, str]] = []      # where `load` looked, for `refresh`
 
     @classmethod
     def load(cls, project_root: Path, home: Path, claude_compat: bool = True) -> SkillRegistry:
@@ -94,9 +95,16 @@ class SkillRegistry:
         if claude_compat:
             dirs.append((project_root / ".claude" / "skills", "project"))
         dirs.append((project_root / ".muyah" / "skills", "project"))
+        reg._dirs = dirs
         for d, source in dirs:
             reg.load_dir(d, source)
         return reg
+
+    def refresh(self) -> None:
+        """Look in the same folders again: a skill written during the session is usable right away."""
+        self.errors = []
+        for d, source in self._dirs:
+            self.load_dir(d, source)
 
     def load_dir(self, directory: Path, source: str) -> None:
         if not directory.is_dir():
@@ -133,6 +141,13 @@ class SkillRegistry:
 
     def get(self, name: str) -> Skill | None:
         name = name.strip().lstrip("/")
+        found = self._find(name)
+        if found is None and self._dirs:
+            self.refresh()                           # it may have been written since the session started
+            found = self._find(name)
+        return found
+
+    def _find(self, name: str) -> Skill | None:
         if name in self._skills:
             return self._skills[name]
         # tolerate "plugin:skill" style and case differences
