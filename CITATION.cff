@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use MUYAH-CODE in your work, please cite it as below."
+title: "MUYAH-CODE"
+type: software
+authors:
+  - name: "MUYAHGaious"
+repository-code: "https://github.com/MUYAHGaious/muyah-code"
+license: Apache-2.0

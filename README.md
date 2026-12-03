@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/python-3.10%E2%80%933.14-3776AB?logo=python&logoColor=white" alt="Python 3.10 to 3.14">
   <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-6fd6c9" alt="Windows, macOS, Linux">
   <img src="https://img.shields.io/badge/providers-20-6fd6c9" alt="20 providers">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
@@ -176,7 +176,18 @@ git clone https://github.com/MUYAHGaious/muyah-code && cd muyah-code
 pip install -e ".[dev]" && python -m pytest -q
 ```
 
-MIT licensed.
+## How to credit
+
+If MUYAH-CODE helps your work, please cite it. GitHub's **Cite this repository** button (from
+[CITATION.cff](CITATION.cff)) gives a ready-made reference, or write:
+
+> MUYAH-CODE by MUYAHGaious, https://github.com/MUYAHGaious/muyah-code
+
+## License
+
+[Apache License 2.0](LICENSE). You may use, change and sell it. If you pass on copies or anything built from it,
+you must include the license and the credit in [NOTICE](NOTICE), and mark the files you changed.
+Citing it when you only use it is a request, not a condition.
 
 ---
 

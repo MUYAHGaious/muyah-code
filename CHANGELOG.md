@@ -5,6 +5,7 @@ All notable changes to MUYAH-CODE. Versions follow [semantic versioning](https:/
 
 ## [Unreleased]
 
+- **The license is now Apache 2.0 (it was MIT).** Anyone who passes on copies, or something built from them, must carry the credit in the new `NOTICE` file. `CITATION.cff` and a "How to credit" section ask everyone else to cite the project. Versions published earlier under MIT stay under MIT.
 - **It knows what day and time it is, and uses it.** A model takes the year its training ended for the present. In a real session in 2026 it searched the web for "most common scams 2025" three times: the prompt had the date, as a bare line that nothing told the model to use.
   - The prompt now names the day and the year, and says to use that year in searches and in anything dated.
   - Every message you send carries the time it was sent (`<now>Tuesday 1 December 2026, 14:32 (UTC+01:00)</now>`). A session that runs past midnight, or is resumed days later, still knows the present. The system prompt itself stays the same between turns.
